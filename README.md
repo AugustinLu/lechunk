@@ -1,2 +1,2 @@
-# lechunk
+# LeChunk
 Using chunks to reduce memory footprint in MLIPs
