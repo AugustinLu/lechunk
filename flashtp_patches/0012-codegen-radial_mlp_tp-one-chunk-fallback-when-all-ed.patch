@@ -1,0 +1,196 @@
+From 007768230992200ed894d886116bd7a31d282c8b Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Wed, 18 Nov 2026 19:33:09 +0900
+Subject: [PATCH 12/15] codegen: radial_mlp_tp one-chunk fallback: when all
+ edges fit in one chunk, keep the activations for the backward pass instead of
+ recomputing them (FLASHTP_RADIAL_FALLBACK=0 turns it off); test against the
+ fallback off
+
+---
+ flashTP_e3nn/codegen.py | 52 +++++++++++++++++++++++++++++---------
+ tests/test_codegen.py   | 56 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 94 insertions(+), 14 deletions(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index 55c998c..f29a09f 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -326,7 +326,9 @@ Reg reg_;
+ #                                                   instead of O(edges x weights); first derivatives only (inference)
+ #   flashtp_gen::radial_mlp_tp(str key, in1, in2, basis, w1, w2, wl, a1, b1, a2, b2, scale, src, dst, chunk)
+ #                                                   the whole radial network (two SiLU hidden layers and the last
+-#                                                   linear layer) per chunk: memory O(edges x basis); inference only
++#                                                   linear layer) per chunk: memory O(edges x basis); inference only.
++#                                                   When all edges fit in one chunk, the activations are kept for the
++#                                                   backward pass instead of recomputed (FLASHTP_RADIAL_FALLBACK=0: off)
+ #   flashtp_gen::radial_mlp_tp_out(..., chunk, n_out) the same, with an output of n_out rows (every dst < n_out): in a
+ #                                                   parallel model the ghost atoms are sources only, so the output
+ #                                                   (and what follows it) needs only the local rows
+@@ -553,6 +555,10 @@ Tensor op_radial_tp(std::string key, Tensor in1, Tensor in2, Tensor h, Tensor wl
+ // both hidden layers and the per-edge weights are recomputed chunk by chunk. Hidden layer i: x -> silu(x @ (a_i w_i))
+ // * b_i (a_i = (h_in var_in)^-1/2, b_i = normalize2mom constant * var_out^1/2); last layer: x @ (scale wl).
+ // First derivatives only (inference: energy, forces, stress).
++static inline bool fallback_enabled() {   // read per call, so tests can compare both paths in one process
++  const char* v = std::getenv("FLASHTP_RADIAL_FALLBACK");
++  return !(v && v[0] == '0');
++}
+ static inline Tensor silu_prime(const Tensor& p) {
+   auto sg = torch::sigmoid(p);
+   return sg * (1 + p * (1 - sg));
+@@ -583,20 +589,36 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     auto st = at::cuda::getCurrentCUDAStream();
+     auto out = torch::zeros({rows, e.dout}, in1.options());
+     auto w1a = w1.detach().mul(a1), w2a = w2.detach().mul(a2), wls = wl.detach().mul(scale);
++    // One-chunk fallback: when every edge fits in one chunk, chunking saves nothing, so the activations are kept for
++    // the backward pass (as the ordinary path does) instead of being recomputed there. What is kept is the chunk's own
++    // workspace, at most the byte budget that set the chunk. FLASHTP_RADIAL_FALLBACK=0 turns it off (always recompute).
++    const bool keep = E > 0 && E <= chunk && fallback_enabled();
++    Tensor kp1, kg1, kp2, kh, kwc;
+     for (int64_t s = 0; s < E; s += chunk) {
+       const int64_t n = std::min(chunk, E - s);
+-      auto g1 = at::silu(at::mm(basis.narrow(0, s, n), w1a)).mul_(b1);
+-      auto h = at::silu(at::mm(g1, w2a)).mul_(b2);
+-      g1 = Tensor();
+-      auto wc = at::mm(h, wls);
++      Tensor wc;
++      if (keep) {
++        kp1 = at::mm(basis.narrow(0, s, n), w1a);
++        kg1 = at::silu(kp1).mul_(b1);
++        kp2 = at::mm(kg1, w2a);
++        kh = at::silu(kp2).mul_(b2);
++        kwc = at::mm(kh, wls);
++        wc = kwc;
++      } else {
++        auto g1 = at::silu(at::mm(basis.narrow(0, s, n), w1a)).mul_(b1);
++        auto h = at::silu(at::mm(g1, w2a)).mul_(b2);
++        g1 = Tensor();
++        wc = at::mm(h, wls);
++      }
+       e.f(in1.data_ptr<float>(), in2.data_ptr<float>() + s * d2, wc.data_ptr<float>(), src.data_ptr<int>() + s,
+           dst.data_ptr<int>() + s, out.data_ptr<float>(), (int)n, st);
+       C10_CUDA_KERNEL_LAUNCH_CHECK();
+     }
+     ctx->saved_data["key"] = key; ctx->saved_data["chunk"] = chunk;
+     ctx->saved_data["a1"] = a1; ctx->saved_data["b1"] = b1; ctx->saved_data["a2"] = a2; ctx->saved_data["b2"] = b2;
+-    ctx->saved_data["scale"] = scale; ctx->saved_data["rows"] = rows;
+-    ctx->save_for_backward({in1, in2, basis, w1, w2, wl, src, dst});
++    ctx->saved_data["scale"] = scale; ctx->saved_data["rows"] = rows; ctx->saved_data["keep"] = keep;
++    if (keep) ctx->save_for_backward({in1, in2, basis, w1, w2, wl, src, dst, kp1, kg1, kp2, kh, kwc});
++    else ctx->save_for_backward({in1, in2, basis, w1, w2, wl, src, dst});
+     return out;
+   }
+   static tensor_list backward(AutogradContext* ctx, tensor_list g) {
+@@ -610,6 +632,7 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     const double a2 = ctx->saved_data["a2"].toDouble(), b2 = ctx->saved_data["b2"].toDouble();
+     const double scale = ctx->saved_data["scale"].toDouble();
+     const int64_t rows = ctx->saved_data["rows"].toInt();
++    const bool keep = ctx->saved_data["keep"].toBool();   // one chunk, activations kept by the forward
+     // needs_input_grad indexes the tensor arguments: in1, in2, basis, w1, w2, wl
+     const bool gb = ctx->needs_input_grad(2), g1w = ctx->needs_input_grad(3), g2w = ctx->needs_input_grad(4),
+                glw = ctx->needs_input_grad(5);
+@@ -628,11 +651,16 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     for (int64_t s = 0; s < E; s += chunk) {
+       const int64_t n = std::min(chunk, E - s);
+       auto bc = basis.narrow(0, s, n);
+-      auto p1 = at::mm(bc, w1a);
+-      auto g1 = at::silu(p1).mul_(b1);
+-      auto p2 = at::mm(g1, w2a);
+-      auto h = at::silu(p2).mul_(b2);
+-      auto wc = at::mm(h, wls);
++      Tensor p1, g1, p2, h, wc;
++      if (keep) {                                           // E <= chunk: the forward's activations, no recomputation
++        p1 = v[8]; g1 = v[9]; p2 = v[10]; h = v[11]; wc = v[12];
++      } else {
++        p1 = at::mm(bc, w1a);
++        g1 = at::silu(p1).mul_(b1);
++        p2 = at::mm(g1, w2a);
++        h = at::silu(p2).mul_(b2);
++        wc = at::mm(h, wls);
++      }
+       auto dwc = torch::empty_like(wc);
+       e.b(in1.data_ptr<float>(), in2.data_ptr<float>() + s * d2, wc.data_ptr<float>(), gout.data_ptr<float>(),
+           src.data_ptr<int>() + s, dst.data_ptr<int>() + s, dIn1.data_ptr<float>(), dIn2.data_ptr<float>() + s * d2,
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index 4affe47..b06adb1 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -13,7 +13,8 @@
+   * flashtp_gen::radial_mlp_tp (whole radial network per chunk) against tp(x, y, e3nn FullyConnectedNet(basis)),
+     and against a float64 e3nn reference for a network with non-power-of-two constants, unsorted destinations,
+     partial gradient requests and an empty edge list; flashtp_gen::radial_mlp_tp_out (output limited to the local
+-    rows of a parallel model) against radial_mlp_tp cut to those rows;
++    rows of a parallel model) against radial_mlp_tp cut to those rows; the one-chunk fallback of radial_mlp_tp against
++    the same call with the fallback off;
+   * the register-cache-off and single-kernel code paths (cache_k=0, split=True/False) against e3nn.
+ Run: python tests/test_codegen.py   (or pytest tests/test_codegen.py). Exit status 1 on any failure."""
+ import functools
+@@ -263,6 +264,57 @@ def test_radial_mlp_tp():
+     check('radial_mlp_tp refuses a wrong weight count', 0.0 if ok else 1.0, 0.0)
+ 
+ 
++@enforced
++def test_radial_mlp_tp_fallback():
++    """One-chunk fallback of flashtp_gen::radial_mlp_tp: when all edges fit in one chunk, the forward keeps the
++    activations and the backward does not recompute them. Against the same call with FLASHTP_RADIAL_FALLBACK=0 (always
++    recompute): output and every gradient, with the weights trainable or frozen, for one chunk (fallback used) and
++    several chunks (fallback not used); a second derivative is still refused."""
++    from e3nn.nn import FullyConnectedNet
++    g = torch.Generator(device=DEV).manual_seed(5)
++    torch.manual_seed(5)
++    i1, i2, io, ins = uvu(*CASES[0][:3])
++    key = codegen.build(i1, i2, io, ins)[1].key
++    P = reference(i1, i2, io, ins).weight_numel
++    N, E, NB = 64, 1000, 8
++    fc = FullyConnectedNet([NB, 64, 64, P], torch.nn.functional.silu).to(DEV)
++    src, dst = graph(N, E, True, g)
++    r = lambda *s: torch.randn(*s, generator=g, device=DEV)
++    x, y, basis, gout = r(N, i1.dim), r(E, i2.dim), r(E, NB), r(N, io.dim)
++    w1, w2, wl, a1, b1, a2, b2, sc = mlp_args(fc)
++
++    def run(chunk, frozen):
++        ws = [w.detach() for w in (w1, w2, wl)] if frozen else [w1, w2, wl]
++        t = [a.clone().requires_grad_() for a in (x, y, basis)]
++        o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], ws[0], ws[1], ws[2], a1, b1, a2, b2, sc, src,
++                                                dst, chunk)
++        wrt = t + ([] if frozen else ws)
++        return [o.detach()] + list(torch.autograd.grad(o, wrt, gout))
++
++    old = os.environ.get('FLASHTP_RADIAL_FALLBACK')
++    try:
++        for chunk in (E, 10 ** 9, 333):
++            for frozen in (False, True):
++                os.environ['FLASHTP_RADIAL_FALLBACK'] = '1'
++                a = run(chunk, frozen)
++                os.environ['FLASHTP_RADIAL_FALLBACK'] = '0'
++                b = run(chunk, frozen)
++                names = ('out', 'd/dx', 'd/dy', 'd/dbasis', 'd/dW1', 'd/dW2', 'd/dWlast')
++                for k, (u, v) in enumerate(zip(a, b)):
++                    check(f'radial_mlp_tp fallback on vs off, {names[k]} [chunk {chunk}, '
++                          f'{"frozen" if frozen else "trainable"}]', rel(u, v), 1e-6)
++        os.environ['FLASHTP_RADIAL_FALLBACK'] = '1'
++        t = [a.clone().requires_grad_() for a in (x, y, basis)]
++        o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], w1, w2, wl, a1, b1, a2, b2, sc, src, dst, E)
++        ok = raises(lambda: torch.autograd.grad(o, t, gout, create_graph=True), RuntimeError, 'first derivatives only')
++        check('radial_mlp_tp fallback refuses create_graph', 0.0 if ok else 1.0, 0.0)
++    finally:
++        if old is None:
++            os.environ.pop('FLASHTP_RADIAL_FALLBACK', None)
++        else:
++            os.environ['FLASHTP_RADIAL_FALLBACK'] = old
++
++
+ @enforced
+ def test_radial_mlp_tp_general():
+     """radial_mlp_tp against an independent float64 reference (e3nn TensorProduct + index_add and FullyConnectedNet,
+@@ -407,7 +459,7 @@ def test_index_check():
+ 
+ if __name__ == '__main__':
+     for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_radial_mlp_tp,
+-              test_radial_mlp_tp_general, test_radial_mlp_tp_out, test_refusals,
++              test_radial_mlp_tp_fallback, test_radial_mlp_tp_general, test_radial_mlp_tp_out, test_refusals,
+               test_index_check):
+         try:
+             t()
+-- 
+2.54.0 (Apple Git-157)
+

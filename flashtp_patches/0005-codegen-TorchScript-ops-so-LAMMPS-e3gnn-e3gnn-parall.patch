@@ -1,0 +1,352 @@
+From 0d292449e7f915dc116f74266d5e07a656009343 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Sun, 15 Nov 2026 17:40:19 +0900
+Subject: [PATCH 05/15] codegen: TorchScript ops, so LAMMPS (e3gnn,
+ e3gnn/parallel) can use the generated kernels
+
+One shared library (flashtp_gen_registry) defines the ops flashtp_gen::fwd/bwd/bwdbwd (raw) and
+flashtp_gen::tp (differentiable twice through C++ autograd). Each layer's library holds only its kernels
+(internal linkage) and hidden, key-named launchers, which it registers with the shared library when loaded,
+so many layer libraries can be preloaded into one process. GeneratedUvuTP is now TorchScript-compatible
+(forward = one call of flashtp_gen::tp), so uvu_TP(..., use_lammps=True) with backend codegen deploys.
+LAMMPS loads codegen.loaded_libraries(), e.g. with LD_PRELOAD.
+
+Checked on GH200 (miyabi, torch 2.5.1): whole model vs stock FlashTP dF <= 7e-6 eV/A, training-step
+weight gradients 1e-7; deployed PM-S in LAMMPS, 12,000 atoms: forces within 1e-5 eV/A of the stock deploy,
+serial and 2 GPUs; NPT MD at 49k atoms per GPU on 2 GPUs: 50-51 s against 83-84 s per 100 steps.
+---
+ flashTP_e3nn/codegen.py | 244 ++++++++++++++++++++++++++++------------
+ flashTP_e3nn/flashTP.py |   9 +-
+ 2 files changed, 178 insertions(+), 75 deletions(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index 93fe494..d318844 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -271,67 +271,160 @@ __global__ void __launch_bounds__(128) bwdbwd_kernel{SUF}(const float* __restric
+ 
+ 
+ # The .cu file holds only the kernels and plain launch functions (no PyTorch headers: nvcc then takes about 10 s
+-# instead of about 2 min); the PyTorch wrappers are in the C++ file, compiled by the host compiler.
+-_CU = r'''
++# instead of about 2 min). Kernels have internal linkage and the launchers carry the layer key and hidden
++# visibility, so many layer libraries can be loaded into one process (LD_PRELOAD in LAMMPS) without clashes.
++_CU = r"""
+ #include <cuda_runtime.h>
++#define HIDDEN __attribute__((visibility("hidden")))
++namespace {
+ KERNELS
+-static dim3 grid_of(long long E, int nexec) { const long long warps = (E + RUN - 1) / RUN; return dim3((unsigned)((warps + 3) / 4), nexec); }
+-extern "C" void launch_fwd(const float* in1, const float* in2, const float* w, const int* src, const int* dst,
+-                           float* out, int E, cudaStream_t st) { LAUNCH_fwd(in1, in2, w, src, dst, out, E) }
+-extern "C" void launch_bwd(const float* in1, const float* in2, const float* w, const float* gout, const int* src,
+-                           const int* dst, float* dIn1, float* dIn2, float* dW, int E, cudaStream_t st) {
++dim3 grid_of(long long E, int nexec) { const long long warps = (E + RUN - 1) / RUN; return dim3((unsigned)((warps + 3) / 4), nexec); }
++}
++extern "C" HIDDEN void launch_fwd_KEYH(const float* in1, const float* in2, const float* w, const int* src,
++    const int* dst, float* out, int E, cudaStream_t st) { LAUNCH_fwd(in1, in2, w, src, dst, out, E) }
++extern "C" HIDDEN void launch_bwd_KEYH(const float* in1, const float* in2, const float* w, const float* gout,
++    const int* src, const int* dst, float* dIn1, float* dIn2, float* dW, int E, cudaStream_t st) {
+   LAUNCH_bwd(in1, in2, w, gout, src, dst, dIn1, dIn2, dW, E) }
+-extern "C" void launch_bwdbwd(const float* dFa, const float* dFb, const float* dFw, const float* gout,
+-                              const float* in1, const float* in2, const float* w, const int* src, const int* dst,
+-                              float* dFdO, float* dLdW, float* dIn1, float* dIn2, int E, cudaStream_t st) {
++extern "C" HIDDEN void launch_bwdbwd_KEYH(const float* dFa, const float* dFb, const float* dFw, const float* gout,
++    const float* in1, const float* in2, const float* w, const int* src, const int* dst,
++    float* dFdO, float* dLdW, float* dIn1, float* dIn2, int E, cudaStream_t st) {
+   LAUNCH_bwdbwd(dFa, dFb, dFw, gout, in1, in2, w, src, dst, dFdO, dLdW, dIn1, dIn2, E) }
+-'''
++"""
++
++# The layer library's C++ file only registers its launchers with the shared registry (no PyTorch headers).
++_CPP = r"""
++#include <cstdint>
++#define HIDDEN __attribute__((visibility("hidden")))
++typedef struct CUstream_st* cudaStream_t;
++extern "C" HIDDEN void launch_fwd_KEYH(const float*, const float*, const float*, const int*, const int*, float*, int,
++                                       cudaStream_t);
++extern "C" HIDDEN void launch_bwd_KEYH(const float*, const float*, const float*, const float*, const int*, const int*,
++                                       float*, float*, float*, int, cudaStream_t);
++extern "C" HIDDEN void launch_bwdbwd_KEYH(const float*, const float*, const float*, const float*, const float*,
++                                          const float*, const float*, const int*, const int*, float*, float*, float*,
++                                          float*, int, cudaStream_t);
++extern "C" void flashtp_gen_register(const char* key, void* f, void* b, void* bb, int64_t dout);
++namespace {
++struct Reg { Reg() { flashtp_gen_register("KEYH", (void*)&launch_fwd_KEYH, (void*)&launch_bwd_KEYH,
++                                         (void*)&launch_bwdbwd_KEYH, DOUT); } };
++Reg reg_;
++}
++"""
+ 
+-_CPP = r'''
+-#include <torch/extension.h>
++# Shared library, compiled once: the registry of loaded layers and the TorchScript ops
++#   flashtp_gen::fwd / bwd / bwdbwd(str key, ...)  raw ops (no autograd), as the Python benchmarks call them
++#   flashtp_gen::tp(str key, in1, in2, w, src, dst) differentiable twice (C++ autograd: forward -> backward ->
++#                                                   double backward), so a scripted model (LAMMPS) and training share it
++_REGISTRY_CPP = r"""
++#include <torch/script.h>
++#include <torch/autograd.h>
+ #include <ATen/cuda/CUDAContext.h>
+ #include <c10/cuda/CUDAGuard.h>
+-extern "C" void launch_fwd(const float*, const float*, const float*, const int*, const int*, float*, int, cudaStream_t);
+-extern "C" void launch_bwd(const float*, const float*, const float*, const float*, const int*, const int*, float*,
+-                           float*, float*, int, cudaStream_t);
+-extern "C" void launch_bwdbwd(const float*, const float*, const float*, const float*, const float*, const float*,
+-                              const float*, const int*, const int*, float*, float*, float*, float*, int, cudaStream_t);
++#include <mutex>
++#include <string>
++#include <unordered_map>
++using torch::Tensor;
++using torch::autograd::AutogradContext;
++using torch::autograd::tensor_list;
++typedef void (*fwd_t)(const float*, const float*, const float*, const int*, const int*, float*, int, cudaStream_t);
++typedef void (*bwd_t)(const float*, const float*, const float*, const float*, const int*, const int*, float*, float*,
++                      float*, int, cudaStream_t);
++typedef void (*bwdbwd_t)(const float*, const float*, const float*, const float*, const float*, const float*,
++                         const float*, const int*, const int*, float*, float*, float*, float*, int, cudaStream_t);
++struct Entry { fwd_t f; bwd_t b; bwdbwd_t bb; int64_t dout; };
++static std::unordered_map<std::string, Entry>& table() { static std::unordered_map<std::string, Entry> t; return t; }
++static std::mutex& mtx() { static std::mutex m; return m; }
++extern "C" __attribute__((visibility("default"))) void flashtp_gen_register(const char* key, void* f, void* b,
++                                                                            void* bb, int64_t dout) {
++  std::lock_guard<std::mutex> g(mtx());
++  table()[key] = Entry{(fwd_t)f, (bwd_t)b, (bwdbwd_t)bb, dout};
++}
++static Entry get(const std::string& key) {
++  std::lock_guard<std::mutex> g(mtx());
++  auto it = table().find(key);
++  TORCH_CHECK(it != table().end(), "flashtp_gen: kernels of layer ", key, " are not loaded (load flashtp_gen_", key,
++              ".so, e.g. with LD_PRELOAD)");
++  return it->second;
++}
+ #define CHK(t) TORCH_CHECK(t.is_cuda() && t.is_contiguous() && (t.scalar_type() == torch::kFloat || t.scalar_type() == torch::kInt), #t " must be a contiguous float32/int32 CUDA tensor")
+-torch::Tensor fwd(torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor src, torch::Tensor dst) {
++Tensor op_fwd(std::string key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) {
+   CHK(in1); CHK(in2); CHK(w); CHK(src); CHK(dst);
++  const Entry e = get(key);
+   const at::cuda::OptionalCUDAGuard g(in1.device());
+-  auto out = torch::zeros({in1.size(0), DOUT}, in1.options());
++  auto out = torch::zeros({in1.size(0), e.dout}, in1.options());
+   const int64_t E = in2.size(0);
+-  if (E > 0) launch_fwd(in1.data_ptr<float>(), in2.data_ptr<float>(), w.data_ptr<float>(), src.data_ptr<int>(),
+-                        dst.data_ptr<int>(), out.data_ptr<float>(), (int)E, at::cuda::getCurrentCUDAStream());
++  if (E > 0) e.f(in1.data_ptr<float>(), in2.data_ptr<float>(), w.data_ptr<float>(), src.data_ptr<int>(),
++                 dst.data_ptr<int>(), out.data_ptr<float>(), (int)E, at::cuda::getCurrentCUDAStream());
+   return out;
+ }
+-std::vector<torch::Tensor> bwd(torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor gout,
+-                               torch::Tensor src, torch::Tensor dst) {
++std::vector<Tensor> op_bwd(std::string key, Tensor in1, Tensor in2, Tensor w, Tensor gout, Tensor src, Tensor dst) {
+   CHK(in1); CHK(in2); CHK(w); CHK(gout); CHK(src); CHK(dst);
++  const Entry e = get(key);
+   const at::cuda::OptionalCUDAGuard g(in1.device());
+   auto dIn1 = torch::zeros_like(in1); auto dIn2 = torch::zeros_like(in2); auto dW = torch::empty_like(w);
+   const int64_t E = in2.size(0);
+-  if (E > 0) launch_bwd(in1.data_ptr<float>(), in2.data_ptr<float>(), w.data_ptr<float>(), gout.data_ptr<float>(),
+-                        src.data_ptr<int>(), dst.data_ptr<int>(), dIn1.data_ptr<float>(), dIn2.data_ptr<float>(),
+-                        dW.data_ptr<float>(), (int)E, at::cuda::getCurrentCUDAStream());
++  if (E > 0) e.b(in1.data_ptr<float>(), in2.data_ptr<float>(), w.data_ptr<float>(), gout.data_ptr<float>(),
++                 src.data_ptr<int>(), dst.data_ptr<int>(), dIn1.data_ptr<float>(), dIn2.data_ptr<float>(),
++                 dW.data_ptr<float>(), (int)E, at::cuda::getCurrentCUDAStream());
+   return {dIn1, dIn2, dW};
+ }
+-std::vector<torch::Tensor> bwdbwd(torch::Tensor dFa, torch::Tensor dFb, torch::Tensor dFw, torch::Tensor gout,
+-                                  torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor src,
+-                                  torch::Tensor dst) {
++std::vector<Tensor> op_bwdbwd(std::string key, Tensor dFa, Tensor dFb, Tensor dFw, Tensor gout, Tensor in1,
++                              Tensor in2, Tensor w, Tensor src, Tensor dst) {
+   CHK(dFa); CHK(dFb); CHK(dFw); CHK(gout); CHK(in1); CHK(in2); CHK(w); CHK(src); CHK(dst);
++  const Entry e = get(key);
+   const at::cuda::OptionalCUDAGuard g(in1.device());
+-  auto dFdO = torch::zeros({in1.size(0), DOUT}, in1.options()); auto dLdW = torch::empty_like(w);
++  auto dFdO = torch::zeros({in1.size(0), e.dout}, in1.options()); auto dLdW = torch::empty_like(w);
+   auto dIn1 = torch::zeros_like(in1); auto dIn2 = torch::zeros_like(in2);
+   const int64_t E = in2.size(0);
+-  if (E > 0) launch_bwdbwd(dFa.data_ptr<float>(), dFb.data_ptr<float>(), dFw.data_ptr<float>(), gout.data_ptr<float>(),
+-                           in1.data_ptr<float>(), in2.data_ptr<float>(), w.data_ptr<float>(), src.data_ptr<int>(),
+-                           dst.data_ptr<int>(), dFdO.data_ptr<float>(), dLdW.data_ptr<float>(), dIn1.data_ptr<float>(),
+-                           dIn2.data_ptr<float>(), (int)E, at::cuda::getCurrentCUDAStream());
++  if (E > 0) e.bb(dFa.data_ptr<float>(), dFb.data_ptr<float>(), dFw.data_ptr<float>(), gout.data_ptr<float>(),
++                  in1.data_ptr<float>(), in2.data_ptr<float>(), w.data_ptr<float>(), src.data_ptr<int>(),
++                  dst.data_ptr<int>(), dFdO.data_ptr<float>(), dLdW.data_ptr<float>(), dIn1.data_ptr<float>(),
++                  dIn2.data_ptr<float>(), (int)E, at::cuda::getCurrentCUDAStream());
+   return {dIn1, dIn2, dLdW, dFdO};
+ }
+-'''
++class TpBwd : public torch::autograd::Function<TpBwd> {
++ public:
++  static tensor_list forward(AutogradContext* ctx, std::string key, Tensor in1, Tensor in2, Tensor w, Tensor gout,
++                             Tensor src, Tensor dst) {
++    ctx->saved_data["key"] = key;
++    ctx->save_for_backward({in1, in2, w, gout, src, dst});
++    return op_bwd(key, in1, in2, w, gout, src, dst);
++  }
++  static tensor_list backward(AutogradContext* ctx, tensor_list g) {
++    auto s = ctx->get_saved_variables();
++    const std::string key = ctx->saved_data["key"].toStringRef();
++    auto z = [](const Tensor& t, const Tensor& like) { return t.defined() ? t.contiguous() : torch::zeros_like(like); };
++    auto r = op_bwdbwd(key, z(g[0], s[0]), z(g[1], s[1]), z(g[2], s[2]), s[3].contiguous(), s[0], s[1], s[2], s[4],
++                       s[5]);
++    return {Tensor(), r[0], r[1], r[2], r[3], Tensor(), Tensor()};
++  }
++};
++class Tp : public torch::autograd::Function<Tp> {
++ public:
++  static Tensor forward(AutogradContext* ctx, std::string key, Tensor in1, Tensor in2, Tensor w, Tensor src,
++                        Tensor dst) {
++    ctx->saved_data["key"] = key;
++    ctx->save_for_backward({in1, in2, w, src, dst});
++    return op_fwd(key, in1, in2, w, src, dst);
++  }
++  static tensor_list backward(AutogradContext* ctx, tensor_list g) {
++    auto s = ctx->get_saved_variables();
++    const std::string key = ctx->saved_data["key"].toStringRef();
++    auto r = TpBwd::apply(key, s[0], s[1], s[2], g[0].contiguous(), s[3], s[4]);
++    return {Tensor(), r[0], r[1], r[2], Tensor(), Tensor()};
++  }
++};
++Tensor op_tp(std::string key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) {
++  return Tp::apply(key, in1.contiguous(), in2.contiguous(), w.contiguous(), src, dst);
++}
++TORCH_LIBRARY(flashtp_gen, m) {
++  m.def("fwd(str key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) -> Tensor", &op_fwd);
++  m.def("bwd(str key, Tensor in1, Tensor in2, Tensor w, Tensor gout, Tensor src, Tensor dst) -> Tensor[]", &op_bwd);
++  m.def("bwdbwd(str key, Tensor dFa, Tensor dFb, Tensor dFw, Tensor gout, Tensor in1, Tensor in2, Tensor w, "
++        "Tensor src, Tensor dst) -> Tensor[]", &op_bwdbwd);
++  m.def("tp(str key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) -> Tensor", &op_tp);
++}
++"""
+ 
+ 
+ STAGE, MAXV, SEL, SUF, CACHE_K = True, 7, [], '', 64
+@@ -370,58 +463,67 @@ def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True
+ 
+ 
+ _CACHE = {}
++_REGISTRY = []
++_LIBS = {}
++
++
++def _registry():
++    """Compile (once) and load the shared op library; returns its path."""
++    if not _REGISTRY:
++        from torch.utils.cpp_extension import load_inline
++        _REGISTRY.append(load_inline(name='flashtp_gen_registry', cpp_sources=_REGISTRY_CPP, is_python_module=False,
++                                     with_cuda=True, extra_cflags=['-O3']))
++    return _REGISTRY[0]
++
++
++class _Ext:
++    """The raw ops of one layer, called by key (what the benchmarks call)."""
++
++    def __init__(self, key):
++        self.key = key
++
++    def fwd(self, in1, in2, w, src, dst):
++        return torch.ops.flashtp_gen.fwd(self.key, in1, in2, w, src, dst)
++
++    def bwd(self, in1, in2, w, gout, src, dst):
++        return torch.ops.flashtp_gen.bwd(self.key, in1, in2, w, gout, src, dst)
++
++    def bwdbwd(self, dFa, dFb, dFw, gout, in1, in2, w, src, dst):
++        return torch.ops.flashtp_gen.bwdbwd(self.key, dFa, dFb, dFw, gout, in1, in2, w, src, dst)
+ 
+ 
+ def build(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None,
+           verbose=False):
++    """Generate, compile (cached on disk by content) and load one layer's kernels; returns (layer, _Ext)."""
+     L, cu, cpp = generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)
+     h = hashlib.sha1((cu + cpp).encode()).hexdigest()[:12]
+     if h not in _CACHE:
+         from torch.utils.cpp_extension import load_inline
+-        _CACHE[h] = load_inline(name=f'flashtp_gen_{h}', cpp_sources=cpp, cuda_sources=cu,
+-                                functions=['fwd', 'bwd', 'bwdbwd'], verbose=verbose,
+-                                extra_cuda_cflags=['-O3', '-lineinfo'])
++        reg = _registry()
++        _LIBS[h] = load_inline(name=f'flashtp_gen_{h}', cpp_sources=cpp.replace('KEYH', h),
++                               cuda_sources=cu.replace('KEYH', h), is_python_module=False, verbose=verbose,
++                               extra_cuda_cflags=['-O3', '-lineinfo'],
++                               extra_ldflags=[reg, '-Wl,-rpath,' + os.path.dirname(reg)])
++        _CACHE[h] = _Ext(h)
+     return L, _CACHE[h]
+ 
+ 
+-class _BwdFn(torch.autograd.Function):
+-    @staticmethod
+-    def forward(ctx, ext, in1, in2, w, gout, src, dst):
+-        ctx.ext = ext
+-        ctx.save_for_backward(in1, in2, w, gout, src, dst)
+-        dIn1, dIn2, dW = ext.bwd(in1, in2, w, gout, src, dst)
+-        return dIn1, dIn2, dW
+-
+-    @staticmethod
+-    def backward(ctx, dFa, dFb, dFw):
+-        in1, in2, w, gout, src, dst = ctx.saved_tensors
+-        z = lambda t, like: (torch.zeros_like(like) if t is None else t.contiguous())
+-        dIn1, dIn2, dLdW, dFdO = ctx.ext.bwdbwd(z(dFa, in1), z(dFb, in2), z(dFw, w), gout.contiguous(), in1, in2, w,
+-                                                src, dst)
+-        return None, dIn1, dIn2, dLdW, dFdO, None, None
+-
+-
+-class _FwdFn(torch.autograd.Function):
+-    @staticmethod
+-    def forward(ctx, ext, in1, in2, w, src, dst):
+-        ctx.ext = ext
+-        ctx.save_for_backward(in1, in2, w, src, dst)
+-        return ext.fwd(in1, in2, w, src, dst)
+-
+-    @staticmethod
+-    def backward(ctx, gout):
+-        in1, in2, w, src, dst = ctx.saved_tensors
+-        dIn1, dIn2, dW = _BwdFn.apply(ctx.ext, in1, in2, w, gout.contiguous(), src, dst)
+-        return None, dIn1, dIn2, dW, None, None
++def loaded_libraries():
++    """Paths of the op library and of every layer library built or loaded in this process, in load order: what a
++    process without Python (LAMMPS) must load before reading a scripted model, e.g. LD_PRELOAD=a.so:b.so:..."""
++    return list(_REGISTRY[:1]) + list(_LIBS.values())
+ 
+ 
+ class GeneratedUvuTP(torch.nn.Module):
+-    """Drop-in for flashTP_e3nn.uvu_TP's module (float32): forward(in1, in2, weight, edge_src, edge_dst)."""
++    """Drop-in for flashTP_e3nn.uvu_TP's module (float32): forward(in1, in2, weight, edge_src, edge_dst).
++    TorchScript-compatible: the forward is one call of the differentiable op flashtp_gen::tp."""
++
++    key: str
+ 
+     def __init__(self, irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None,
+                  **_):
+         super().__init__()
+-        self.layer, self.ext = build(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)
++        self.key = build(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)[1].key
+ 
+     def forward(self, in1, in2, weight, edge_src, edge_dst):
+-        return _FwdFn.apply(self.ext, in1.contiguous(), in2.contiguous(), weight.contiguous(), edge_src, edge_dst)
++        return torch.ops.flashtp_gen.tp(self.key, in1, in2, weight, edge_src, edge_dst)
+diff --git a/flashTP_e3nn/flashTP.py b/flashTP_e3nn/flashTP.py
+index ed8e2fd..5795c48 100644
+--- a/flashTP_e3nn/flashTP.py
++++ b/flashTP_e3nn/flashTP.py
+@@ -49,14 +49,15 @@ def uvu_TP(
+         Data type for all internal tensors and kernels.
+     use_lammps : when using lammps it uses .so file that includes C++ side torch registration (only registered forward and backward for inference)
+     backend : None, "flashtp" or "codegen" (experimental). "codegen" generates and compiles CUDA kernels for this
+-        layer (flashTP_e3nn.codegen: constants compiled in, per-lane values in registers); float32 and Python
+-        autograd only (no LAMMPS/TorchScript). None reads the FLASHTP_BACKEND environment variable.
++        layer (flashTP_e3nn.codegen: constants compiled in, per-lane values in registers); float32 only. Its module is
++        TorchScript-compatible, so it also serves use_lammps=True (LAMMPS must load codegen.loaded_libraries(),
++        e.g. with LD_PRELOAD). None reads the FLASHTP_BACKEND environment variable.
+     """
+     import os
+     backend = backend or os.environ.get("FLASHTP_BACKEND", "flashtp")
+-    if backend == "codegen" and dtype == torch.float32 and not use_lammps:
++    if backend == "codegen" and dtype == torch.float32:
+         from .codegen import GeneratedUvuTP
+-        logger.info("Using generated kernels (flashTP_e3nn.codegen)")
++        logger.info("Using generated kernels (flashTP_e3nn.codegen)%s", " for TorchScript/LAMMPS" if use_lammps else "")
+         return GeneratedUvuTP(irreps_in1, irreps_in2, irreps_out, instructions,
+                               run=int(os.environ.get("FLASHTP_CODEGEN_RUN", 8))).to(device)
+ 
+-- 
+2.54.0 (Apple Git-157)
+

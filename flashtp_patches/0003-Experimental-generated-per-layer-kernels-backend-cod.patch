@@ -1,0 +1,484 @@
+From aceab5be6f7b0b4807838705cf53f5fe47bca107 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Sat, 14 Nov 2026 03:29:51 +0900
+Subject: [PATCH 03/15] Experimental: generated per-layer kernels
+ (backend="codegen")
+
+flashTP_e3nn/codegen.py generates, compiles (torch load_inline, cached) and wraps
+CUDA kernels for one uvu layer: forward, backward and double backward, same math,
+layouts and work split as the sptp_exp_opt_large kernels (warp = edge run x exec,
+lane = channel), with:
+- path structure, Clebsch-Gordan values and path weights compiled in as literals,
+  so per-lane values live in registers: no shared-memory arrays, no __constant__
+  uploads, no per-call setup;
+- a warp takes RUN=8 consecutive edges: with destination-ordered edges the output
+  (forward) and dF/dO (double backward) sums of a destination stay in registers
+  and are written once per run, and dL/dO is loaded once per run;
+- per-op choices (one kernel per in1 irrep, register-cache threshold, atomics
+  staged through shared memory) set from alternated A/B on an RTX 2080 Ti;
+- launches on the current stream and device (graph-safe by construction).
+
+Opt-in: uvu_TP(..., backend="codegen") or FLASHTP_BACKEND=codegen. float32 and
+Python autograd only (no LAMMPS/TorchScript); first build of a layer compiles for
+about two minutes.
+
+RTX 2080 Ti, 24 SevenNet layers (7net-0, 7net-l3i5, PM-S, PM-M; 768 and 2,592
+atoms), alternated against stock FlashTP: forward 6.2x, backward 6.2x, double
+backward 7.2x in total (per layer 4.0-8.5x), outputs within 5.2e-7 relative.
+---
+ flashTP_e3nn/codegen.py | 410 ++++++++++++++++++++++++++++++++++++++++
+ flashTP_e3nn/flashTP.py |  13 +-
+ 2 files changed, 422 insertions(+), 1 deletion(-)
+ create mode 100644 flashTP_e3nn/codegen.py
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+new file mode 100644
+index 0000000..d039ac5
+--- /dev/null
++++ b/flashTP_e3nn/codegen.py
+@@ -0,0 +1,410 @@
++"""Experimental: per-layer generated CUDA kernels for FlashTP's uvu tensor product (forward, backward, double backward).
++
++Same math, layouts and parallel decomposition as FlashTP's sptp_exp_opt_large kernels (one warp per edge run and
++exec = (in1 irrep, 32-channel chunk), lane = channel), but generated for one layer at construction time:
++  * path structure, Clebsch-Gordan values and path weights are compiled in as literals, so every per-lane value
++    (in1 slice, in2, accumulators) lives in registers: no shared memory, no __constant__ uploads, no per-call setup;
++  * a warp handles RUN consecutive edges; with edges ordered by destination (SevenNet's order) the output and dF/dO
++    sums for one destination stay in registers and are written once per destination run instead of once per edge,
++    and dL/dO at the destination is loaded once per run;
++  * dL/din2 of every exec is added into one (edges, in2) array (no (edges, execs*in2) buffer and no extra sum).
++Any edge order is correct; destination order only makes it faster.
++Kernels are compiled with torch.utils.cpp_extension.load_inline (cached by layer signature).
++"""
++import hashlib
++import os
++
++import torch
++from e3nn import o3
++
++WARP = 32
++
++
++def _f(x):
++    return '%.9ef' % float(torch.tensor(float(x), dtype=torch.float32))
++
++
++class _Layer:
++    """Everything the generator needs, in FlashTP's conventions (uvu, in2 multiplicity 1)."""
++
++    def __init__(self, irreps_in1, irreps_in2, irreps_out, instructions):
++        self.i1, self.i2, self.io = o3.Irreps(irreps_in1), o3.Irreps(irreps_in2), o3.Irreps(irreps_out)
++        tp = o3.TensorProduct(self.i1, self.i2, self.io, instructions, shared_weights=False, internal_weights=False)
++        s1, s2, so = self.i1.slices(), self.i2.slices(), self.io.slices()
++        self.paths = []      # per instruction
++        woff = 0
++        for ins in tp.instructions:
++            assert ins.connection_mode == 'uvu' and ins.has_weight
++            mul, ir1 = self.i1[ins.i_in1]
++            mul2, ir2 = self.i2[ins.i_in2]
++            mulo, iro = self.io[ins.i_out]
++            assert mul2 == 1 and mulo == mul and mul % WARP == 0
++            cg = o3.wigner_3j(ir1.l, ir2.l, iro.l)
++            terms = [(int(i), int(j), int(k), float(cg[i, j, k])) for i, j, k in cg.nonzero()]
++            self.paths.append(dict(i1=ins.i_in1, mul=mul, iv=ir1.dim, jstart=s2[ins.i_in2].start, jv=ir2.dim,
++                                   kstart=so[ins.i_out].start, kv=iro.dim, pw=float(ins.path_weight),
++                                   woff=woff, terms=terms))
++            woff += mul
++        assert woff == tp.weight_numel
++        self.nw = woff
++        self.execs = []      # (in1 irrep index, chunk)
++        for a, (mul, ir) in enumerate(self.i1):
++            for c in range(mul // WARP):
++                if any(p['i1'] == a for p in self.paths):
++                    self.execs.append((a, c))
++        self.in1_start = [s.start for s in s1]
++        self.d1, self.d2, self.do = self.i1.dim, self.i2.dim, self.io.dim
++
++    def exec_paths(self, a):
++        return [p for p in self.paths if p['i1'] == a]
++
++
++def _atomic_vec(ptr, base, vals, stage):
++    """add per-lane values vals[m] to ptr[base + lane*n + m]; staged through shared memory -> 32 consecutive floats
++    per atomic instruction (base is the start of the warp's 32*n chunk, without the lane offset)."""
++    n = len(vals)
++    if not stage or n == 1:
++        return ' '.join(f'atomicAdd({ptr} + {base} + lane * {n} + {m}, {v});' for m, v in enumerate(vals))
++    return ('{ ' + ' '.join(f'S[lane * {n} + {m}] = {v};' for m, v in enumerate(vals)) + ' __syncwarp(); '
++            + ' '.join(f'atomicAdd({ptr} + {base} + {32 * t} + lane, S[{32 * t} + lane]);' for t in range(n))
++            + ' __syncwarp(); }')
++
++
++def _uv_expr(p, k, A, B):
++    """sum over (i, j) of C[i,j,k] A[i] B[j]  for fixed k (A, B: name prefixes or callables)."""
++    t = [f"{_f(c)}*{A(i)}*{B(p['jstart'] + j)}" for i, j, kk, c in p['terms'] if kk == k]
++    return ' + '.join(t) if t else '0.0f'
++
++
++def _header(L, a, c, p_list):
++    iv = L.i1[a].ir.dim
++    off = L.in1_start[a] + iv * WARP * c
++    used_j = sorted({p['jstart'] + j for p in p_list for _, j, _, _ in p['terms']})
++    return iv, off, used_j
++
++
++def _gen_fwd(L, RUN):
++    cases = []
++    for x, (a, c) in enumerate([L.execs[i] for i in SEL]):
++        P = L.exec_paths(a); iv, off, used_j = _header(L, a, c, P)
++        acc = [f'o{q}_{k}' for q, p in enumerate(P) for k in range(p['kv'])]
++        s = [f'    case {x}: {{', '      float ' + ', '.join(f'{v} = 0.f' for v in acc) + ';',
++             '      int cur = dst[e0];',
++             '      for (int e = e0; e < e1; ++e) {',
++             '        const int d = dst[e];',
++             '        if (d != cur) { FLUSH; cur = d; }',
++             f'        const float* A = in1 + (size_t)src[e] * {L.d1} + {off} + lane * {iv};',
++             '        ' + ' '.join(f'const float a{i} = A[{i}];' for i in range(iv)),
++             f'        const float* B = in2 + (size_t)e * {L.d2};',
++             '        ' + ' '.join(f'const float b{j} = __ldg(B + {j});' for j in used_j),
++             f'        const float* W = w + (size_t)e * {L.nw} + {32 * c} + lane;']
++        flush = []
++        for q, p in enumerate(P):
++            s.append(f"        {{ const float ww = W[{p['woff']}] * {_f(p['pw'])};")
++            for k in range(p['kv']):
++                s.append(f"          o{q}_{k} += ww * ({_uv_expr(p, k, lambda i: f'a{i}', lambda j: f'b{j}')});")
++            s.append('        }')
++            base = f"(size_t)cur * {L.do} + {p['kstart'] + p['kv'] * WARP * c}"
++            flush.append(_atomic_vec('out', base, [f'o{q}_{k}' for k in range(p['kv'])], STAGE))
++            flush.append(' '.join(f'o{q}_{k} = 0.f;' for k in range(p['kv'])))
++        s += ['      }', '      FLUSH;', '    } break;']
++        cases.append('\n'.join(s).replace('FLUSH', '{ ' + ' '.join(flush) + ' }'))
++    return f'''
++__global__ void __launch_bounds__(128) fwd_kernel{SUF}(const float* __restrict__ in1, const float* __restrict__ in2,
++    const float* __restrict__ w, const int* __restrict__ src, const int* __restrict__ dst, float* __restrict__ out,
++    const int E) {{
++  const int lane = threadIdx.x & 31;
++  __shared__ float S_all[4][32 * {MAXV}];
++  float* S = S_all[threadIdx.x >> 5];
++  const int e0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * {RUN};
++  if (e0 >= E) return;
++  const int e1 = min(e0 + {RUN}, E);
++  switch (blockIdx.y) {{
++{chr(10).join(cases)}
++  }}
++}}'''
++
++
++def _reduce_store_din2(used_j, L, name='db'):
++    """warp-reduce the per-lane dL/din2 partials and add them into (edges, in2) (lane j%32 writes j)."""
++    out = []
++    for n, j in enumerate(used_j):
++        out.append(f'{{ float v = {name}{j}; v += __shfl_xor_sync(0xffffffff, v, 16); '
++                   f'v += __shfl_xor_sync(0xffffffff, v, 8); v += __shfl_xor_sync(0xffffffff, v, 4); '
++                   f'v += __shfl_xor_sync(0xffffffff, v, 2); v += __shfl_xor_sync(0xffffffff, v, 1); '
++                   f'if (lane == {n % 32}) atomicAdd(dIn2 + (size_t)e * {L.d2} + {j}, v); }}')
++    return out
++
++
++def _gen_bwd(L, RUN):
++    cases = []
++    for x, (a, c) in enumerate([L.execs[i] for i in SEL]):
++        P = L.exec_paths(a); iv, off, used_j = _header(L, a, c, P)
++        g = [f'g{q}_{k}' for q, p in enumerate(P) for k in range(p['kv'])]
++        cached = len(g) <= CACHE_K   # keep dL/dO of the destination in registers across the edge run
++        gload = lambda q, p: ' '.join(f"{'' if cached else 'const float '}g{q}_{k} = gout[(size_t)d * {L.do} + "
++                                      f"{p['kstart'] + p['kv'] * WARP * c} + lane * {p['kv']} + {k}];" for k in range(p['kv']))
++        s = [f'    case {x}: {{'] + (['      float ' + ', '.join(g) + ';'] if cached else []) + ['      int cur = -1;',
++             '      for (int e = e0; e < e1; ++e) {', '        const int d = dst[e];']
++        if cached:
++            s += ['        if (d != cur) {', '          cur = d;'] + ['          ' + gload(q, p) for q, p in enumerate(P)] + ['        }']
++        s += ['        const int sidx = src[e];',
++              f'        const float* A = in1 + (size_t)sidx * {L.d1} + {off} + lane * {iv};',
++              '        ' + ' '.join(f'const float a{i} = A[{i}];' for i in range(iv)),
++              f'        const float* B = in2 + (size_t)e * {L.d2};',
++              '        ' + ' '.join(f'const float b{j} = __ldg(B + {j});' for j in used_j),
++              f'        const float* W = w + (size_t)e * {L.nw} + {32 * c} + lane;',
++              f'        float* DW = dW + (size_t)e * {L.nw} + {32 * c} + lane;',
++              '        ' + ' '.join(f'float da{i} = 0.f;' for i in range(iv)),
++              '        ' + ' '.join(f'float db{j} = 0.f;' for j in used_j)]
++        for q, p in enumerate(P):
++            s.append(f"        {{ const float ww = W[{p['woff']}] * {_f(p['pw'])};")
++            if not cached:
++                s.append('          ' + gload(q, p))
++            dw = []
++            for k in range(p['kv']):
++                s.append(f"          const float uv{k} = {_uv_expr(p, k, lambda i: f'a{i}', lambda j: f'b{j}')};")
++                s.append(f'          const float t{k} = g{q}_{k} * ww;')
++                dw.append(f'g{q}_{k} * uv{k}')
++            s.append(f"          DW[{p['woff']}] = {_f(p['pw'])} * ({' + '.join(dw)});")
++            for i, j, k, cg in p['terms']:
++                jj = p['jstart'] + j
++                s.append(f'          da{i} += {_f(cg)} * t{k} * b{jj}; db{jj} += {_f(cg)} * t{k} * a{i};')
++            s.append('        }')
++        # plain (lane-strided) atomics in the backward: staging measured 6% slower there (2080 Ti)
++        s.append('        ' + _atomic_vec('dIn1', f'(size_t)sidx * {L.d1} + {off}', [f'da{i}' for i in range(iv)], False))
++        s += ['        ' + x_ for x_ in _reduce_store_din2(used_j, L)]
++        s += ['      }', '    } break;']
++        cases.append('\n'.join(s))
++    return f'''
++__global__ void __launch_bounds__(128) bwd_kernel{SUF}(const float* __restrict__ in1, const float* __restrict__ in2,
++    const float* __restrict__ w, const float* __restrict__ gout, const int* __restrict__ src,
++    const int* __restrict__ dst, float* __restrict__ dIn1, float* __restrict__ dIn2, float* __restrict__ dW,
++    const int E) {{
++  const int lane = threadIdx.x & 31;
++  __shared__ float S_all[4][32 * {MAXV}];
++  float* S = S_all[threadIdx.x >> 5];
++  const int e0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * {RUN};
++  if (e0 >= E) return;
++  const int e1 = min(e0 + {RUN}, E);
++  switch (blockIdx.y) {{
++{chr(10).join(cases)}
++  }}
++}}'''
++
++
++def _gen_bwdbwd(L, RUN):
++    cases = []
++    for x, (a, c) in enumerate([L.execs[i] for i in SEL]):
++        P = L.exec_paths(a); iv, off, used_j = _header(L, a, c, P)
++        g = [f'g{q}_{k}' for q, p in enumerate(P) for k in range(p['kv'])]
++        acc = [f'o{q}_{k}' for q, p in enumerate(P) for k in range(p['kv'])]
++        cached = len(g) <= CACHE_K   # dL/dO and the dF/dO sums of the destination stay in registers across the run
++        gload = lambda q, p: ' '.join(f"{'' if cached else 'const float '}g{q}_{k} = gout[(size_t)d * {L.do} + "
++                                      f"{p['kstart'] + p['kv'] * WARP * c} + lane * {p['kv']} + {k}];" for k in range(p['kv']))
++        s = [f'    case {x}: {{']
++        flush = []
++        if cached:
++            s += ['      float ' + ', '.join(g) + ';', '      float ' + ', '.join(f'{v} = 0.f' for v in acc) + ';']
++        s += ['      int cur = dst[e0];', '      bool have = false;',
++              '      for (int e = e0; e < e1; ++e) {', '        const int d = dst[e];']
++        if cached:
++            s += ['        if (d != cur || !have) {', '          if (have) FLUSH;', '          cur = d; have = true;']
++            for q, p in enumerate(P):
++                s.append('          ' + gload(q, p))
++                fb = f"(size_t)cur * {L.do} + {p['kstart'] + p['kv'] * WARP * c}"
++                flush.append(_atomic_vec('dFdO', fb, [f'o{q}_{k}' for k in range(p['kv'])], STAGE))
++                flush.append(' '.join(f'o{q}_{k} = 0.f;' for k in range(p['kv'])))
++            s += ['        }']
++        s += ['        const int sidx = src[e];',
++              f'        const size_t ao = (size_t)sidx * {L.d1} + {off} + lane * {iv};',
++              '        ' + ' '.join(f'const float a{i} = in1[ao + {i}]; const float fa{i} = dFa[ao + {i}];'
++                                    for i in range(iv)),
++              f'        const size_t bo = (size_t)e * {L.d2};',
++              '        ' + ' '.join(f'const float b{j} = __ldg(in2 + bo + {j}); const float fb{j} = __ldg(dFb + bo + {j});'
++                                    for j in used_j),
++              f'        const size_t wo = (size_t)e * {L.nw} + {32 * c} + lane;',
++              '        ' + ' '.join(f'float da{i} = 0.f;' for i in range(iv)),
++              '        ' + ' '.join(f'float db{j} = 0.f;' for j in used_j)]
++        for q, p in enumerate(P):
++            pw = _f(p['pw'])
++            s.append(f"        {{ const float ww = w[wo + {p['woff']}] * {pw}; const float fw = dFw[wo + {p['woff']}] * {pw};")
++            if not cached:
++                s.append('          ' + gload(q, p))
++            dw = []
++            for k in range(p['kv']):
++                s.append(f"          const float uv{k} = {_uv_expr(p, k, lambda i: f'a{i}', lambda j: f'b{j}')};")
++                s.append(f"          const float fuv{k} = {_uv_expr(p, k, lambda i: f'fa{i}', lambda j: f'b{j}')}"
++                         f" + {_uv_expr(p, k, lambda i: f'a{i}', lambda j: f'fb{j}')};")
++                if cached:
++                    s.append(f'          o{q}_{k} += fuv{k} * ww + uv{k} * fw;')
++                dw.append(f'g{q}_{k} * fuv{k}')
++            s.append(f"          dLdW[wo + {p['woff']}] = {pw} * ({' + '.join(dw)});")
++            if not cached:   # per-edge dF/dO, added at the destination right away
++                fb = f"(size_t)d * {L.do} + {p['kstart'] + p['kv'] * WARP * c}"
++                s.append('          ' + _atomic_vec('dFdO', fb, [f'(fuv{k} * ww + uv{k} * fw)' for k in range(p['kv'])], STAGE))
++            for i, j, k, cg in p['terms']:
++                jj = p['jstart'] + j
++                s.append(f'          {{ const float t = {_f(cg)} * g{q}_{k};'
++                         f' da{i} += t * (fw * b{jj} + ww * fb{jj}); db{jj} += t * (fw * a{i} + ww * fa{i}); }}')
++            s.append('        }')
++        s.append('        ' + _atomic_vec('dIn1', f'(size_t)sidx * {L.d1} + {off}', [f'da{i}' for i in range(iv)], STAGE))
++        s += ['        ' + x_ for x_ in _reduce_store_din2(used_j, L)]
++        s += ['      }'] + (['      if (have) FLUSH;'] if cached else []) + ['    } break;']
++        cases.append('\n'.join(s).replace('FLUSH', '{ ' + ' '.join(flush) + ' }'))
++    return f'''
++__global__ void __launch_bounds__(128) bwdbwd_kernel{SUF}(const float* __restrict__ dFa, const float* __restrict__ dFb,
++    const float* __restrict__ dFw, const float* __restrict__ gout, const float* __restrict__ in1,
++    const float* __restrict__ in2, const float* __restrict__ w, const int* __restrict__ src,
++    const int* __restrict__ dst, float* __restrict__ dFdO, float* __restrict__ dLdW, float* __restrict__ dIn1,
++    float* __restrict__ dIn2, const int E) {{
++  const int lane = threadIdx.x & 31;
++  __shared__ float S_all[4][32 * {MAXV}];
++  float* S = S_all[threadIdx.x >> 5];
++  const int e0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * {RUN};
++  if (e0 >= E) return;
++  const int e1 = min(e0 + {RUN}, E);
++  switch (blockIdx.y) {{
++{chr(10).join(cases)}
++  }}
++}}'''
++
++
++_HOST = r'''
++#include <torch/extension.h>
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
++KERNELS
++static dim3 grid_of(int64_t E, int nexec) { const int64_t warps = (E + RUN - 1) / RUN; return dim3((unsigned)((warps + 3) / 4), nexec); }
++#define CHK(t) TORCH_CHECK(t.is_cuda() && t.is_contiguous(), #t " must be a contiguous CUDA tensor")
++torch::Tensor fwd(torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor src, torch::Tensor dst) {
++  CHK(in1); CHK(in2); CHK(w); CHK(src); CHK(dst);
++  const at::cuda::OptionalCUDAGuard g(in1.device());
++  auto out = torch::zeros({in1.size(0), DOUT}, in1.options());
++  const int64_t E = in2.size(0);
++  if (E > 0) { auto st = at::cuda::getCurrentCUDAStream(); LAUNCH_fwd(in1.data_ptr<float>(),       in2.data_ptr<float>(), w.data_ptr<float>(), src.data_ptr<int>(), dst.data_ptr<int>(), out.data_ptr<float>(), (int)E) }
++  return out;
++}
++std::vector<torch::Tensor> bwd(torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor gout,
++                               torch::Tensor src, torch::Tensor dst) {
++  CHK(in1); CHK(in2); CHK(w); CHK(gout); CHK(src); CHK(dst);
++  const at::cuda::OptionalCUDAGuard g(in1.device());
++  auto dIn1 = torch::zeros_like(in1); auto dIn2 = torch::zeros_like(in2); auto dW = torch::empty_like(w);
++  const int64_t E = in2.size(0);
++  if (E > 0) { auto st = at::cuda::getCurrentCUDAStream(); LAUNCH_bwd(in1.data_ptr<float>(),       in2.data_ptr<float>(), w.data_ptr<float>(), gout.data_ptr<float>(), src.data_ptr<int>(), dst.data_ptr<int>(),       dIn1.data_ptr<float>(), dIn2.data_ptr<float>(), dW.data_ptr<float>(), (int)E) }
++  return {dIn1, dIn2, dW};
++}
++std::vector<torch::Tensor> bwdbwd(torch::Tensor dFa, torch::Tensor dFb, torch::Tensor dFw, torch::Tensor gout,
++                                  torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor src,
++                                  torch::Tensor dst) {
++  CHK(dFa); CHK(dFb); CHK(dFw); CHK(gout); CHK(in1); CHK(in2); CHK(w); CHK(src); CHK(dst);
++  const at::cuda::OptionalCUDAGuard g(in1.device());
++  auto dFdO = torch::zeros({in1.size(0), DOUT}, in1.options()); auto dLdW = torch::empty_like(w);
++  auto dIn1 = torch::zeros_like(in1); auto dIn2 = torch::zeros_like(in2);
++  const int64_t E = in2.size(0);
++  if (E > 0) { auto st = at::cuda::getCurrentCUDAStream(); LAUNCH_bwdbwd(dFa.data_ptr<float>(),       dFb.data_ptr<float>(), dFw.data_ptr<float>(), gout.data_ptr<float>(), in1.data_ptr<float>(),       in2.data_ptr<float>(), w.data_ptr<float>(), src.data_ptr<int>(), dst.data_ptr<int>(), dFdO.data_ptr<float>(),       dLdW.data_ptr<float>(), dIn1.data_ptr<float>(), dIn2.data_ptr<float>(), (int)E) }
++  return {dIn1, dIn2, dLdW, dFdO};
++}
++'''
++
++_CPP = '''
++#include <torch/extension.h>
++torch::Tensor fwd(torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor src, torch::Tensor dst);
++std::vector<torch::Tensor> bwd(torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor gout,
++                               torch::Tensor src, torch::Tensor dst);
++std::vector<torch::Tensor> bwdbwd(torch::Tensor dFa, torch::Tensor dFb, torch::Tensor dFw, torch::Tensor gout,
++                                  torch::Tensor in1, torch::Tensor in2, torch::Tensor w, torch::Tensor src,
++                                  torch::Tensor dst);
++'''
++
++
++STAGE, MAXV, SEL, SUF, CACHE_K = True, 7, [], '', 64
++
++
++# defaults chosen from alternated A/B on an RTX 2080 Ti (FLASHTP_DEV.md): per op, whether to use one kernel per in1
++# irrep (each with only the registers its paths need) and the register-cache threshold (values per lane)
++SPLIT = dict(fwd=False, bwd=True, bwdbwd=True)
++CACHE = dict(fwd=10**9, bwd=64, bwdbwd=16)
++
++
++def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None):
++    """split / cache_k: None = per-op defaults (SPLIT, CACHE); a bool / int applies to all three ops."""
++    global STAGE, MAXV, SEL, SUF, CACHE_K
++    L = _Layer(irreps_in1, irreps_in2, irreps_out, instructions)
++    STAGE = stage
++    MAXV = max([p['kv'] for p in L.paths] + [p['iv'] for p in L.paths])
++    by_irrep = {}
++    for x, (a, c) in enumerate(L.execs):
++        by_irrep.setdefault(a, []).append(x)
++    k = ''
++    launch = {'fwd': [], 'bwd': [], 'bwdbwd': []}
++    gen = {'fwd': _gen_fwd, 'bwd': _gen_bwd, 'bwdbwd': _gen_bwdbwd}
++    for op in launch:
++        sp = SPLIT[op] if split is None else split
++        CACHE_K = CACHE[op] if cache_k is None else cache_k
++        groups = list(by_irrep.values()) if sp else [list(range(len(L.execs)))]
++        for gi, sel in enumerate(groups):
++            SEL, SUF = sel, f'_{gi}'
++            k += gen[op](L, run)
++            launch[op].append(f'{op}_kernel_{gi}<<<grid_of(E, {len(sel)}), 128, 0, st>>>(__VA_ARGS__);')
++    macros = ''.join(f'#define LAUNCH_{op}(...) ' + ' '.join(v) + '\n' for op, v in launch.items())
++    src = (_HOST.replace('KERNELS', k + '\n' + macros).replace('RUN', str(run)).replace('DOUT', str(L.do)))
++    return L, src
++
++
++_CACHE = {}
++
++
++def build(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None,
++          verbose=False):
++    L, src = generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)
++    h = hashlib.sha1(src.encode()).hexdigest()[:12]
++    if h not in _CACHE:
++        from torch.utils.cpp_extension import load_inline
++        _CACHE[h] = load_inline(name=f'flashtp_gen_{h}', cpp_sources=_CPP, cuda_sources=src,
++                                functions=['fwd', 'bwd', 'bwdbwd'], verbose=verbose,
++                                extra_cuda_cflags=['-O3', '--use_fast_math', '-lineinfo'] if os.environ.get('FLASHTP_GEN_FASTMATH') else ['-O3', '-lineinfo'])
++    return L, _CACHE[h]
++
++
++class _BwdFn(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, ext, in1, in2, w, gout, src, dst):
++        ctx.ext = ext
++        ctx.save_for_backward(in1, in2, w, gout, src, dst)
++        dIn1, dIn2, dW = ext.bwd(in1, in2, w, gout, src, dst)
++        return dIn1, dIn2, dW
++
++    @staticmethod
++    def backward(ctx, dFa, dFb, dFw):
++        in1, in2, w, gout, src, dst = ctx.saved_tensors
++        z = lambda t, like: (torch.zeros_like(like) if t is None else t.contiguous())
++        dIn1, dIn2, dLdW, dFdO = ctx.ext.bwdbwd(z(dFa, in1), z(dFb, in2), z(dFw, w), gout.contiguous(), in1, in2, w,
++                                                src, dst)
++        return None, dIn1, dIn2, dLdW, dFdO, None, None
++
++
++class _FwdFn(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, ext, in1, in2, w, src, dst):
++        ctx.ext = ext
++        ctx.save_for_backward(in1, in2, w, src, dst)
++        return ext.fwd(in1, in2, w, src, dst)
++
++    @staticmethod
++    def backward(ctx, gout):
++        in1, in2, w, src, dst = ctx.saved_tensors
++        dIn1, dIn2, dW = _BwdFn.apply(ctx.ext, in1, in2, w, gout.contiguous(), src, dst)
++        return None, dIn1, dIn2, dW, None, None
++
++
++class GeneratedUvuTP(torch.nn.Module):
++    """Drop-in for flashTP_e3nn.uvu_TP's module (float32): forward(in1, in2, weight, edge_src, edge_dst)."""
++
++    def __init__(self, irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None,
++                 **_):
++        super().__init__()
++        self.layer, self.ext = build(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)
++
++    def forward(self, in1, in2, weight, edge_src, edge_dst):
++        return _FwdFn.apply(self.ext, in1.contiguous(), in2.contiguous(), weight.contiguous(), edge_src, edge_dst)
+diff --git a/flashTP_e3nn/flashTP.py b/flashTP_e3nn/flashTP.py
+index 285413d..ed8e2fd 100644
+--- a/flashTP_e3nn/flashTP.py
++++ b/flashTP_e3nn/flashTP.py
+@@ -17,7 +17,8 @@ def uvu_TP(
+     smem_size = None,
+     device="cuda",
+     dtype=torch.float32,
+-    use_lammps=False
++    use_lammps=False,
++    backend=None,
+ ):
+     """
+     Wrapper function to create and return different fused_uvu_TP instance
+@@ -47,7 +48,17 @@ def uvu_TP(
+     dtype : torch.dtype, default=torch.float32
+         Data type for all internal tensors and kernels.
+     use_lammps : when using lammps it uses .so file that includes C++ side torch registration (only registered forward and backward for inference)
++    backend : None, "flashtp" or "codegen" (experimental). "codegen" generates and compiles CUDA kernels for this
++        layer (flashTP_e3nn.codegen: constants compiled in, per-lane values in registers); float32 and Python
++        autograd only (no LAMMPS/TorchScript). None reads the FLASHTP_BACKEND environment variable.
+     """
++    import os
++    backend = backend or os.environ.get("FLASHTP_BACKEND", "flashtp")
++    if backend == "codegen" and dtype == torch.float32 and not use_lammps:
++        from .codegen import GeneratedUvuTP
++        logger.info("Using generated kernels (flashTP_e3nn.codegen)")
++        return GeneratedUvuTP(irreps_in1, irreps_in2, irreps_out, instructions,
++                              run=int(os.environ.get("FLASHTP_CODEGEN_RUN", 8))).to(device)
+ 
+     # Supported TensorProduct options
+     # irrep_normalization = "component"
+-- 
+2.54.0 (Apple Git-157)
+

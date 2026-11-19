@@ -1,0 +1,165 @@
+From 45db706b670ba34cf4d575349698ec22a699fcc5 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Mon, 16 Nov 2026 01:34:12 +0900
+Subject: [PATCH 10/15] tests: radial_mlp_tp against float64 e3nn with
+ non-power-of-two constants; strict runner fails on NaN
+
+After the tri audit of 2026-11-16:
+- test_radial_mlp_tp_general: float64 e3nn reference (TensorProduct + index_add,
+  FullyConnectedNet [7, 48, 56, P], variance_in 0.7, variance_out 1.3: no constant
+  a power of two), unsorted destinations, four gradient-request patterns, chunks 7,
+  333 and all, empty edge list; chunk = E in test_radial_mlp_tp
+- test_streams.py all --strict: non-finite errors and a child's non-zero exit fail
+
+A100 (wisteria 10333859): test_codegen 0 failures, test_streams --strict 0 failed.
+---
+ tests/test_codegen.py | 71 +++++++++++++++++++++++++++++++++++++++++--
+ tests/test_streams.py | 12 ++++++--
+ 2 files changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index c29784b..2779eee 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -10,10 +10,13 @@
+   * flashtp_gen::radial_tp against tp(x, y, s * h @ W): output and gradients for x, y, h, W, chunk sizes from 1 edge
+     to all edges, with and without the W gradient requested; an empty edge list (forward and backward); refusal of
+     a second derivative;
+-  * flashtp_gen::radial_mlp_tp (whole radial network per chunk) against tp(x, y, e3nn FullyConnectedNet(basis));
++  * flashtp_gen::radial_mlp_tp (whole radial network per chunk) against tp(x, y, e3nn FullyConnectedNet(basis)),
++    and against a float64 e3nn reference for a network with non-power-of-two constants, unsorted destinations,
++    partial gradient requests and an empty edge list;
+   * the register-cache-off and single-kernel code paths (cache_k=0, split=True/False) against e3nn.
+ Run: python tests/test_codegen.py   (or pytest tests/test_codegen.py). Exit status 1 on any failure."""
+ import functools
++import math
+ import os
+ import subprocess
+ import sys
+@@ -240,7 +243,7 @@ def test_radial_mlp_tp():
+ 
+     ref = grads(lambda a, b, c: torch.ops.flashtp_gen.tp(key, a, b, fc(c), src, dst))
+     w1, w2, wl, a1, b1, a2, b2, sc = mlp_args(fc)
+-    for chunk in (1, 7, 128, 899, 10 ** 9):
++    for chunk in (1, 7, 128, 899, 900, 10 ** 9):
+         got = grads(lambda a, b, c: torch.ops.flashtp_gen.radial_mlp_tp(key, a, b, c, w1, w2, wl, a1, b1, a2, b2, sc,
+                                                                           src, dst, chunk))
+         for k, nm in enumerate(('out', 'd/dx', 'd/dy', 'd/dbasis', 'd/dW1', 'd/dW2', 'd/dWlast')):
+@@ -259,6 +262,67 @@ def test_radial_mlp_tp():
+     check('radial_mlp_tp refuses a wrong weight count', 0.0 if ok else 1.0, 0.0)
+ 
+ 
++@enforced
++def test_radial_mlp_tp_general():
++    """radial_mlp_tp against an independent float64 reference (e3nn TensorProduct + index_add and FullyConnectedNet,
++    all in float64) for a network whose constants are not powers of two ([7, 48, 56, P], variance_in 0.7,
++    variance_out 1.3), unsorted destinations; partial gradient requests; an empty edge list."""
++    import copy
++    from e3nn.nn import FullyConnectedNet
++    g = torch.Generator(device=DEV).manual_seed(5)
++    torch.manual_seed(5)
++    i1, i2, io, ins = uvu(*CASES[1][:3])
++    key = codegen.build(i1, i2, io, ins)[1].key
++    tp64 = reference(i1, i2, io, ins).double()
++    P = tp64.weight_numel
++    N, E, NB = 50, 900, 7
++    fc = FullyConnectedNet([NB, 48, 56, P], torch.nn.functional.silu, variance_in=0.7, variance_out=1.3).to(DEV)
++    fc64 = copy.deepcopy(fc).double()
++    src, dst = graph(N, E, False, g)
++    r = lambda *s: torch.randn(*s, generator=g, device=DEV, dtype=torch.float64)
++    x, y, basis, gout = r(N, i1.dim), r(E, i2.dim), r(E, NB), r(N, io.dim)
++    w1, w2, wl, a1, b1, a2, b2, sc = mlp_args(fc)
++    check('general network: constants are not powers of two',
++          0.0 if all(abs(math.log2(c) - round(math.log2(c))) > 1e-6 for c in (a1, a2, sc)) else 1.0, 0.0)
++
++    def run64(req):
++        t = [v.clone().requires_grad_(q) for v, q in zip((x, y, basis), req[:3])]
++        ps = [p_.requires_grad_(q) for p_, q in zip(fc64.parameters(), req[3:])]
++        o = torch.zeros(N, io.dim, dtype=torch.float64, device=DEV).index_add(0, dst.long(),
++                                                                              tp64(t[0][src.long()], t[1], fc64(t[2])))
++        want = [v for v, q in zip(t + ps, req) if q]
++        return [o.detach()] + [q.detach() for q in torch.autograd.grad(o, want, gout)]
++
++    def run32(req, chunk):
++        t = [v.float().clone().requires_grad_(q) for v, q in zip((x, y, basis), req[:3])]
++        ws = [w.detach().clone().requires_grad_(q) for w, q in zip((w1, w2, wl), req[3:])]
++        o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], ws[0], ws[1], ws[2], a1, b1, a2, b2, sc,
++                                                src, dst, chunk)
++        want = [v for v, q in zip(t + ws, req) if q]
++        return [o.detach().double()] + [q.detach().double() for q in torch.autograd.grad(o, want, gout.float())]
++
++    names = ('d/dx', 'd/dy', 'd/dbasis', 'd/dW1', 'd/dW2', 'd/dWlast')
++    for req, tag in (((True,) * 6, 'all'), ((False, False, True, False, False, True), 'basis + Wlast'),
++                     ((False, False, False, True, False, False), 'W1 only'),
++                     ((True, True, True, False, False, False), 'inputs only')):
++        ref = run64(req)
++        for chunk in (7, 333, 10 ** 9):
++            got = run32(req, chunk)
++            sel = ['out'] + [n for n, q in zip(names, req) if q]
++            for k, nm in enumerate(sel):
++                check(f'radial_mlp_tp vs float64 e3nn, {tag}, {nm} [chunk {chunk}]', rel(got[k], ref[k]), 2e-6)
++    # empty edge list: zero output; every requested gradient defined and zero
++    t = [x.float().clone().requires_grad_(), y[:0].float().clone().requires_grad_(),
++         basis[:0].float().clone().requires_grad_()]
++    ws = [w.detach().clone().requires_grad_() for w in (w1, w2, wl)]
++    o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], ws[0], ws[1], ws[2], a1, b1, a2, b2, sc,
++                                            src[:0], dst[:0], 64)
++    gr = torch.autograd.grad(o, t + ws, gout.float())
++    check('radial_mlp_tp, no edges: every gradient defined', float(sum(q is None for q in gr)), 0.0)
++    check('radial_mlp_tp, no edges: zero output and gradients',
++          max([float(o.abs().max())] + [float(q.abs().max()) for q in gr if q.numel()]), 0.0)
++
++
+ @enforced
+ def test_refusals():
+     i1, i2, io, ins = uvu('40x0e+8x1o', '1x0e+1x1o', 1)
+@@ -288,7 +352,8 @@ def test_index_check():
+ 
+ 
+ if __name__ == '__main__':
+-    for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_radial_mlp_tp, test_refusals,
++    for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_radial_mlp_tp,
++              test_radial_mlp_tp_general, test_refusals,
+               test_index_check):
+         try:
+             t()
+diff --git a/tests/test_streams.py b/tests/test_streams.py
+index 6c03bcc..d4e2be6 100644
+--- a/tests/test_streams.py
++++ b/tests/test_streams.py
+@@ -17,7 +17,8 @@ Each test runs in its own process (a crash cannot hide the other results) and pr
+ usage: python repro_flashtp_streams.py [all|eager|sidestream|graph1|graph2|hostblock|compile]
+ FlashTP is imported from PYTHONPATH or the environment, so the same script checks a stock and a patched build.
+ """
+-import json, os, random, subprocess, sys, time
++import json
++import math, os, random, subprocess, sys, time
+ 
+ TESTS = ['eager', 'sidestream', 'graph1', 'graph2', 'hostblock', 'compile', 'device']
+ N_NODE, K_NEIGH = 256, 32          # 8,192 edges, grouped by destination as in FlashTP's own example
+@@ -171,7 +172,8 @@ def run(test):
+ 
+ def main():
+     """`all` reports every test (stock FlashTP is expected to fail several: this is the reproducer). `all --strict`
+-    exits with status 1 if any test failed to run or any error against e3nn exceeds 1e-5 (skipped tests pass)."""
++    exits with status 1 if any test failed to run, exited with an error, or has an error against e3nn above 1e-5
++    or not finite (skipped tests pass)."""
+     args = [a for a in sys.argv[1:] if a != '--strict']
+     test = args[0] if args else 'all'
+     if test != 'all':
+@@ -186,7 +188,11 @@ def main():
+                 print(lines[-1], flush=True)
+                 d = json.loads(lines[-1][7:])
+                 errs = {k: v for k, v in d.items() if k.startswith('relerr') and k != 'relerr_vs_capture_inputs'}
+-                if d.get('failed') or any(v > 1e-5 for v in errs.values()):
++                # NaN or a non-number fails (NaN > 1e-5 is False); so does a child that printed a result and then
++                # exited with an error
++                nonfinite = any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in errs.values())
++                if d.get('failed') or nonfinite or any(v > 1e-5 for v in errs.values() if not nonfinite) \
++                        or p.returncode != 0:
+                     bad.append(t)
+             else:
+                 err = [l for l in p.stderr.splitlines() if l.strip()]
+-- 
+2.54.0 (Apple Git-157)
+

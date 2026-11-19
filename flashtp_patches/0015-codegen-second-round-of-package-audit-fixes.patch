@@ -1,0 +1,69 @@
+From 84826296646c7e56802a0b4e12bc0dc7f73854e8 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Thu, 19 Nov 2026 23:33:17 +0900
+Subject: [PATCH 15/15] codegen: second round of package audit fixes
+
+- a layer library's hash includes the name of the op library it links to, so a changed op library never relinks an
+  existing layer library in place (older deployments keep matching their manifests)
+- a layer with no exec (e.g. a zero-channel irrep) is refused at generation, like an empty instruction list
+- one #include <string> instead of two
+- test_guards: an empty FLASHTP_RADIAL_FALLBACK_FRACTION is compared with the setting unset (tolerance 1e-6)
+---
+ flashTP_e3nn/codegen.py | 10 ++++++----
+ tests/test_codegen.py   |  3 ++-
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index a53d2b0..51ce13b 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -347,7 +347,6 @@ _REGISTRY_CPP = r"""
+ #include <cstdlib>
+ #include <string>
+ #include <mutex>
+-#include <string>
+ #include <unordered_map>
+ namespace flashtp_gen_impl {
+ using torch::Tensor;
+@@ -807,8 +806,8 @@ def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True
+ def _generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k):
+     global STAGE, MAXV, SEL, SUF, CACHE_K
+     L = _Layer(irreps_in1, irreps_in2, irreps_out, instructions)
+-    if not L.paths:
+-        raise ValueError('codegen: the layer has no tensor-product path (empty instructions)')
++    if not L.paths or not L.execs:
++        raise ValueError('codegen: the layer has no tensor-product path (empty instructions or zero channels)')
+     STAGE = stage
+     MAXV = max([p['kv'] for p in L.paths] + [p['iv'] for p in L.paths])
+     by_irrep = {}
+@@ -868,8 +867,11 @@ def build(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, s
+           verbose=False):
+     """Generate, compile (cached on disk by content) and load one layer's kernels; returns (layer, _Ext)."""
+     L, cu, cpp = generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)
+-    h = hashlib.sha1((cu + cpp).encode()).hexdigest()[:12]
+     with _GEN_LOCK:
++        # the layer library links to the op library: its name (which carries the toolchain and the op library's
++        # source) is part of the layer's hash, so a changed op library never relinks an existing layer library
++        reg = os.path.basename(_registry())
++        h = hashlib.sha1((cu + cpp + reg).encode()).hexdigest()[:12]
+         return L, _load(h, cu, cpp, verbose)
+ 
+ 
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index 6d51d4a..3e37285 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -491,8 +491,9 @@ def test_guards():
+             os.environ[var] = val
+             check(f'{var}={val} refused', 0.0 if raises(call, RuntimeError, var) else 1.0, 0.0)
+             del os.environ[var]
++        unset = call()
+         os.environ['FLASHTP_RADIAL_FALLBACK_FRACTION'] = ''          # empty = unset: the default applies
+-        check('empty FLASHTP_RADIAL_FALLBACK_FRACTION = default', rel(call(), call()), 0.0)
++        check('empty FLASHTP_RADIAL_FALLBACK_FRACTION = unset', rel(call(), unset), 1e-6)
+         del os.environ['FLASHTP_RADIAL_FALLBACK_FRACTION']
+     finally:
+         for k, v in saved.items():
+-- 
+2.54.0 (Apple Git-157)
+

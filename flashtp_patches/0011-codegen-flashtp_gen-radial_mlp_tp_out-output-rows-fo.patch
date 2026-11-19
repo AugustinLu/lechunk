@@ -1,0 +1,210 @@
+From 6188335147c863f94a6f29b8f47596e2afb78d97 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Tue, 17 Nov 2026 07:36:23 +0900
+Subject: [PATCH 11/15] codegen: flashtp_gen::radial_mlp_tp_out, output rows
+ for local atoms only (opt-in)
+
+Parallel LAMMPS (e3gnn/parallel): destinations are always local atoms, so the
+convolution output needs only n_out = nlocal rows instead of local + ghost.
+Backward checks gout has n_out rows; FLASHTP_GEN_CHECK_INDICES=1 checks dst < n_out.
+
+Measured on one A100-40GB (wisteria job 10341484, PM-S whole network, one rank,
+187,500 atoms with 80,712 ghosts): no change in peak (37,075 MiB both), step
+time (88.7-89.9 s per 20 steps) or capacity (210,912 runs, 236,196 fails both);
+PM-M capacity also unchanged (49,152). Forces agree with stock within 7.9e-6 eV/A.
+The ghost cost lies elsewhere; kept as an opt-in (radial_chunk_patch local_out).
+---
+ flashTP_e3nn/codegen.py | 36 ++++++++++++++++++++-----
+ tests/test_codegen.py   | 58 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 86 insertions(+), 8 deletions(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index 0f147a2..55c998c 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -327,6 +327,9 @@ Reg reg_;
+ #   flashtp_gen::radial_mlp_tp(str key, in1, in2, basis, w1, w2, wl, a1, b1, a2, b2, scale, src, dst, chunk)
+ #                                                   the whole radial network (two SiLU hidden layers and the last
+ #                                                   linear layer) per chunk: memory O(edges x basis); inference only
++#   flashtp_gen::radial_mlp_tp_out(..., chunk, n_out) the same, with an output of n_out rows (every dst < n_out): in a
++#                                                   parallel model the ghost atoms are sources only, so the output
++#                                                   (and what follows it) needs only the local rows
+ _REGISTRY_CPP = r"""
+ #include <torch/script.h>
+ #include <torch/autograd.h>
+@@ -558,17 +561,27 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+  public:
+   static Tensor forward(AutogradContext* ctx, std::string key, Tensor in1, Tensor in2, Tensor basis, Tensor w1,
+                         Tensor w2, Tensor wl, double a1, double b1, double a2, double b2, double scale, Tensor src,
+-                        Tensor dst, int64_t chunk) {
++                        Tensor dst, int64_t chunk, int64_t n_out) {
+     TORCH_CHECK(chunk > 0, "radial_mlp_tp: chunk must be positive");
+     const Entry e = get(key);
+     const int64_t E = chk_call(e, in1, in2, src, dst), d2 = e.d2;
++    // output rows: n_out < 0 means one per input node; otherwise the caller guarantees 0 <= dst < n_out (checked
++    // with FLASHTP_GEN_CHECK_INDICES=1, as the other index contracts)
++    const int64_t rows = n_out < 0 ? in1.size(0) : n_out;
++    TORCH_CHECK(rows <= in1.size(0), "radial_mlp_tp_out: n_out (", rows, ") exceeds the number of input nodes (",
++                in1.size(0), ")");
++    static const bool check_idx = [] { const char* v = std::getenv("FLASHTP_GEN_CHECK_INDICES"); return v && v[0] == '1'; }();
++    if (check_idx && E > 0 && rows < in1.size(0)) {
++      const int64_t hi = dst.max().item<int64_t>();
++      TORCH_CHECK(hi < rows, "radial_mlp_tp_out: destination ", hi, " outside the ", rows, " output rows");
++    }
+     chk_2d(basis, "basis", E, basis.dim() == 2 ? basis.size(1) : -1, in1);
+     chk_2d(w1, "w1", basis.size(1), w1.dim() == 2 ? w1.size(1) : -1, in1);
+     chk_2d(w2, "w2", w1.size(1), w2.dim() == 2 ? w2.size(1) : -1, in1);
+     chk_2d(wl, "wl", w2.size(1), e.nw, in1);
+     const at::cuda::OptionalCUDAGuard g(in1.device());
+     auto st = at::cuda::getCurrentCUDAStream();
+-    auto out = torch::zeros({in1.size(0), e.dout}, in1.options());
++    auto out = torch::zeros({rows, e.dout}, in1.options());
+     auto w1a = w1.detach().mul(a1), w2a = w2.detach().mul(a2), wls = wl.detach().mul(scale);
+     for (int64_t s = 0; s < E; s += chunk) {
+       const int64_t n = std::min(chunk, E - s);
+@@ -582,7 +595,7 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     }
+     ctx->saved_data["key"] = key; ctx->saved_data["chunk"] = chunk;
+     ctx->saved_data["a1"] = a1; ctx->saved_data["b1"] = b1; ctx->saved_data["a2"] = a2; ctx->saved_data["b2"] = b2;
+-    ctx->saved_data["scale"] = scale;
++    ctx->saved_data["scale"] = scale; ctx->saved_data["rows"] = rows;
+     ctx->save_for_backward({in1, in2, basis, w1, w2, wl, src, dst});
+     return out;
+   }
+@@ -596,6 +609,7 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     const double a1 = ctx->saved_data["a1"].toDouble(), b1 = ctx->saved_data["b1"].toDouble();
+     const double a2 = ctx->saved_data["a2"].toDouble(), b2 = ctx->saved_data["b2"].toDouble();
+     const double scale = ctx->saved_data["scale"].toDouble();
++    const int64_t rows = ctx->saved_data["rows"].toInt();
+     // needs_input_grad indexes the tensor arguments: in1, in2, basis, w1, w2, wl
+     const bool gb = ctx->needs_input_grad(2), g1w = ctx->needs_input_grad(3), g2w = ctx->needs_input_grad(4),
+                glw = ctx->needs_input_grad(5);
+@@ -603,7 +617,7 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     const at::cuda::OptionalCUDAGuard gd(in1.device());
+     auto st = at::cuda::getCurrentCUDAStream();
+     Tensor gout = g[0].contiguous();
+-    chk_2d(gout, "gout", in1.size(0), e.dout, in1);
++    chk_2d(gout, "gout", rows, e.dout, in1);
+     auto dIn1 = torch::zeros_like(in1); auto dIn2 = torch::zeros_like(in2);
+     Tensor dB = gb ? torch::empty_like(basis) : Tensor();
+     Tensor dW1 = g1w ? torch::zeros_like(w1) : Tensor(), dW2 = g2w ? torch::zeros_like(w2) : Tensor();
+@@ -638,14 +652,21 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+       if (gb) { auto dbc = dB.narrow(0, s, n); at::mm_out(dbc, dp1, w1aT); }
+     }
+     return {Tensor(), dIn1, dIn2, dB, dW1, dW2, dWl, Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(),
+-            Tensor(), Tensor()};
++            Tensor(), Tensor(), Tensor()};
+   }
+ };
+ Tensor op_radial_mlp_tp(std::string key, Tensor in1, Tensor in2, Tensor basis, Tensor w1, Tensor w2, Tensor wl,
+                         double a1, double b1, double a2, double b2, double scale, Tensor src, Tensor dst,
+                         int64_t chunk) {
+   return RadialMlpTp::apply(key, in1.contiguous(), in2.contiguous(), basis.contiguous(), w1.contiguous(),
+-                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src, dst, chunk);
++                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src, dst, chunk, -1);
++}
++Tensor op_radial_mlp_tp_out(std::string key, Tensor in1, Tensor in2, Tensor basis, Tensor w1, Tensor w2, Tensor wl,
++                            double a1, double b1, double a2, double b2, double scale, Tensor src, Tensor dst,
++                            int64_t chunk, int64_t n_out) {
++  TORCH_CHECK(n_out >= 0, "radial_mlp_tp_out: n_out must be >= 0");
++  return RadialMlpTp::apply(key, in1.contiguous(), in2.contiguous(), basis.contiguous(), w1.contiguous(),
++                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src, dst, chunk, n_out);
+ }
+ }  // namespace flashtp_gen_impl
+ 
+@@ -674,6 +695,9 @@ TORCH_LIBRARY(flashtp_gen, m) {
+         "int chunk) -> Tensor", &op_radial_tp);
+   m.def("radial_mlp_tp(str key, Tensor in1, Tensor in2, Tensor basis, Tensor w1, Tensor w2, Tensor wl, float a1, "
+         "float b1, float a2, float b2, float scale, Tensor src, Tensor dst, int chunk) -> Tensor", &op_radial_mlp_tp);
++  m.def("radial_mlp_tp_out(str key, Tensor in1, Tensor in2, Tensor basis, Tensor w1, Tensor w2, Tensor wl, float a1, "
++        "float b1, float a2, float b2, float scale, Tensor src, Tensor dst, int chunk, int n_out) -> Tensor",
++        &op_radial_mlp_tp_out);
+ }
+ """
+ 
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index 2779eee..4affe47 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -12,7 +12,8 @@
+     a second derivative;
+   * flashtp_gen::radial_mlp_tp (whole radial network per chunk) against tp(x, y, e3nn FullyConnectedNet(basis)),
+     and against a float64 e3nn reference for a network with non-power-of-two constants, unsorted destinations,
+-    partial gradient requests and an empty edge list;
++    partial gradient requests and an empty edge list; flashtp_gen::radial_mlp_tp_out (output limited to the local
++    rows of a parallel model) against radial_mlp_tp cut to those rows;
+   * the register-cache-off and single-kernel code paths (cache_k=0, split=True/False) against e3nn.
+ Run: python tests/test_codegen.py   (or pytest tests/test_codegen.py). Exit status 1 on any failure."""
+ import functools
+@@ -323,6 +324,59 @@ def test_radial_mlp_tp_general():
+           max([float(o.abs().max())] + [float(q.abs().max()) for q in gr if q.numel()]), 0.0)
+ 
+ 
++@enforced
++def test_radial_mlp_tp_out():
++    """flashtp_gen::radial_mlp_tp_out (output limited to the first n_out rows, as for the local atoms of a parallel
++    model whose ghost atoms are sources only) against radial_mlp_tp's full output cut to those rows: output and
++    gradients for x (all rows, ghosts included), y, basis and the three weights, with the cotangent zero on the other
++    rows; n_out larger than the node count and a destination outside n_out (with FLASHTP_GEN_CHECK_INDICES=1) refused."""
++    from e3nn.nn import FullyConnectedNet
++    g = torch.Generator(device=DEV).manual_seed(6)
++    torch.manual_seed(6)
++    i1, i2, io, ins = uvu(*CASES[1][:3])
++    key = codegen.build(i1, i2, io, ins)[1].key
++    P = reference(i1, i2, io, ins).weight_numel
++    N, NL, E, NB = 50, 31, 900, 8
++    fc = FullyConnectedNet([NB, 64, 64, P], torch.nn.functional.silu).to(DEV)
++    w1, w2, wl, a1, b1, a2, b2, sc = mlp_args(fc)
++    src = torch.randint(0, N, (E,), generator=g, device=DEV).int()
++    dst = torch.randint(0, NL, (E,), generator=g, device=DEV).sort().values.int()
++    r = lambda *s: torch.randn(*s, generator=g, device=DEV)
++    x, y, basis, gl = r(N, i1.dim), r(E, i2.dim), r(E, NB), r(NL, io.dim)
++    gfull = torch.cat([gl, torch.zeros(N - NL, io.dim, device=DEV)])
++    params = [w1, w2, wl]
++
++    def grads(fn, gout):
++        t = [a.clone().requires_grad_() for a in (x, y, basis)]
++        o = fn(*t)
++        return [o.detach()] + list(torch.autograd.grad(o, t + params, gout))
++
++    ref = grads(lambda a, b, c: torch.ops.flashtp_gen.radial_mlp_tp(key, a, b, c, w1, w2, wl, a1, b1, a2, b2, sc,
++                                                                      src, dst, 128), gfull)
++    check('radial_mlp_tp: rows beyond the destinations are zero', float(ref[0][NL:].abs().max()), 0.0)
++    ref[0] = ref[0][:NL]
++    for chunk in (7, 128, 10 ** 9):
++        got = grads(lambda a, b, c: torch.ops.flashtp_gen.radial_mlp_tp_out(key, a, b, c, w1, w2, wl, a1, b1, a2, b2,
++                                                                              sc, src, dst, chunk, NL), gl)
++        check(f'radial_mlp_tp_out shape [chunk {chunk}]', 0.0 if tuple(got[0].shape) == (NL, io.dim) else 1.0, 0.0)
++        for k, nm in enumerate(('out', 'd/dx', 'd/dy', 'd/dbasis', 'd/dW1', 'd/dW2', 'd/dWlast')):
++            check(f'radial_mlp_tp_out vs radial_mlp_tp {nm} [chunk {chunk}]', rel(got[k], ref[k]), 2e-6)
++    ok = raises(lambda: torch.ops.flashtp_gen.radial_mlp_tp_out(key, x, y, basis, w1, w2, wl, a1, b1, a2, b2, sc,
++                                                                src, dst, 128, N + 1), RuntimeError, 'exceeds')
++    check('radial_mlp_tp_out refuses n_out > nodes', 0.0 if ok else 1.0, 0.0)
++    code = ("import torch, sys; sys.path.insert(0, %r); import test_codegen as t; from e3nn.nn import FullyConnectedNet; "
++            "i1, i2, io, ins = t.uvu(*t.CASES[1][:3]); key = t.codegen.build(i1, i2, io, ins)[1].key; "
++            "P = t.reference(i1, i2, io, ins).weight_numel; fc = FullyConnectedNet([8, 64, 64, P], torch.nn.functional.silu).cuda(); "
++            "a = t.mlp_args(fc); E = 100; src = torch.zeros(E, dtype=torch.int32, device='cuda'); dst = src.clone(); dst[5] = 20; "
++            "torch.ops.flashtp_gen.radial_mlp_tp_out(key, torch.randn(50, i1.dim, device='cuda'), torch.randn(E, i2.dim, device='cuda'), "
++            "torch.randn(E, 8, device='cuda'), a[0], a[1], a[2], *a[3:], src, dst, 64, 10)") % os.path.dirname(
++                os.path.abspath(__file__))
++    rr = subprocess.run([sys.executable, '-c', code], env=dict(os.environ, FLASHTP_GEN_CHECK_INDICES='1'),
++                        capture_output=True, text=True)
++    check('radial_mlp_tp_out refuses a destination >= n_out with FLASHTP_GEN_CHECK_INDICES=1',
++          0.0 if (rr.returncode != 0 and 'outside the' in rr.stderr) else 1.0, 0.0)
++
++
+ @enforced
+ def test_refusals():
+     i1, i2, io, ins = uvu('40x0e+8x1o', '1x0e+1x1o', 1)
+@@ -353,7 +407,7 @@ def test_index_check():
+ 
+ if __name__ == '__main__':
+     for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_radial_mlp_tp,
+-              test_radial_mlp_tp_general, test_refusals,
++              test_radial_mlp_tp_general, test_radial_mlp_tp_out, test_refusals,
+               test_index_check):
+         try:
+             t()
+-- 
+2.54.0 (Apple Git-157)
+

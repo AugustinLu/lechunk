@@ -1,0 +1,382 @@
+From 24a470c75ecef10967ac634562f4ea8c264118f5 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Sun, 15 Nov 2026 21:43:40 +0900
+Subject: [PATCH 08/15] Harden generated ops after external audits (v6)
+
+- generator: lock around generation and load_inline; run must be 1-64
+- toolchain and GPU architecture in the generated source (library hash)
+- registry keeps the first registration; optional index check
+  (FLASHTP_GEN_CHECK_INDICES=1)
+- warn when codegen is requested with a dtype other than float32
+- tests: failures enforced (exit 1), tighter tolerance, non-power-of-two
+  scale, refusals, index check, uncached and split/unsplit code paths;
+  test_streams.py --strict
+
+Tested on A100 (wisteria 10332415, 10332525): 0 failures.
+---
+ flashTP_e3nn/codegen.py |  49 +++++++++++++--
+ flashTP_e3nn/flashTP.py |   2 +
+ tests/test_codegen.py   | 128 ++++++++++++++++++++++++++++++++--------
+ tests/test_streams.py   |  15 ++++-
+ 4 files changed, 161 insertions(+), 33 deletions(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index 6ed9d0a..01158da 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -13,6 +13,7 @@ Kernels are compiled with torch.utils.cpp_extension.load_inline (cached by layer
+ """
+ import hashlib
+ import os
++import threading
+ 
+ import torch
+ from e3nn import o3
+@@ -331,6 +332,7 @@ _REGISTRY_CPP = r"""
+ #include <c10/cuda/CUDAException.h>
+ #include <climits>
+ #include <cstdio>
++#include <cstdlib>
+ #include <mutex>
+ #include <string>
+ #include <unordered_map>
+@@ -376,6 +378,16 @@ int64_t chk_call(const Entry& e, const Tensor& in1, const Tensor& in2, const Ten
+   TORCH_CHECK(E <= INT_MAX - 1024, "flashtp_gen: too many edges for 32-bit edge indices (", E, ")");
+   chk_2d(in2, "in2", E, e.d2, in1);
+   chk_i(src, "src", E, in1); chk_i(dst, "dst", E, in1);
++  // Contract: 0 <= src, dst < in1.size(0). Checking the values costs a device-to-host copy, so it is done only with
++  // FLASHTP_GEN_CHECK_INDICES=1 (debugging); out-of-range indices otherwise give out-of-bounds device accesses.
++  static const bool check_idx = [] { const char* v = std::getenv("FLASHTP_GEN_CHECK_INDICES"); return v && v[0] == '1'; }();
++  if (check_idx && E > 0) {
++    const int64_t n = in1.size(0);
++    for (const Tensor* t : {&src, &dst}) {
++      const int64_t lo = t->min().item<int64_t>(), hi = t->max().item<int64_t>();
++      TORCH_CHECK(lo >= 0 && hi < n, "flashtp_gen: edge index out of range [", lo, ", ", hi, "] for ", n, " nodes");
++    }
++  }
+   return E;
+ }
+ Tensor op_fwd(std::string key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) {
+@@ -539,9 +551,9 @@ extern "C" __attribute__((visibility("default"))) void flashtp_gen_register_v2(c
+   using namespace flashtp_gen_impl;
+   std::lock_guard<std::mutex> g(mtx());
+   auto it = table().find(key);
+-  if (it != table().end() && (it->second.d1 != d1 || it->second.d2 != d2 || it->second.nw != nw ||
+-                              it->second.dout != dout)) {
+-    std::fprintf(stderr, "flashtp_gen: key %s registered twice with different shapes; keeping the first\n", key);
++  if (it != table().end()) {   // keep the first registration (a key names one layer: it hashes the generated source)
++    if (it->second.d1 != d1 || it->second.d2 != d2 || it->second.nw != nw || it->second.dout != dout)
++      std::fprintf(stderr, "flashtp_gen: key %s registered twice with different shapes; keeping the first\n", key);
+     return;
+   }
+   table()[key] = Entry{(fwd_t)f, (bwd_t)b, (bwdbwd_t)bb, d1, d2, nw, dout};
+@@ -568,8 +580,28 @@ SPLIT = dict(fwd=False, bwd=True, bwdbwd=True)
+ CACHE = dict(fwd=10**9, bwd=64, bwdbwd=16)
+ 
+ 
++_GEN_LOCK = threading.RLock()   # the generator helpers read module globals: one generation at a time per process
++
++
++def _fingerprint():
++    """Toolchain and target, written into the generated source so that the content hash (the library name and key)
++    differs between PyTorch/CUDA versions and GPU architectures sharing one TORCH_EXTENSIONS_DIR."""
++    arch = os.environ.get('TORCH_CUDA_ARCH_LIST', '')
++    if not arch and torch.cuda.is_available():
++        arch = '%d.%d' % torch.cuda.get_device_capability()
++    return f'// flashtp_gen build: torch {torch.__version__}, cuda {torch.version.cuda}, arch {arch}\n'
++
++
+ def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None):
+-    """split / cache_k: None = per-op defaults (SPLIT, CACHE); a bool / int applies to all three ops."""
++    """split / cache_k: None = per-op defaults (SPLIT, CACHE); a bool / int applies to all three ops.
++    run: edges per warp, 1-64 (the 32-bit edge-count guard of the ops assumes run <= 64)."""
++    if not (isinstance(run, int) and 1 <= run <= 64):
++        raise ValueError(f'codegen: run must be an integer in [1, 64], got {run!r}')
++    with _GEN_LOCK:
++        return _generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)
++
++
++def _generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k):
+     global STAGE, MAXV, SEL, SUF, CACHE_K
+     L = _Layer(irreps_in1, irreps_in2, irreps_out, instructions)
+     STAGE = stage
+@@ -589,7 +621,7 @@ def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True
+             k += gen[op](L, run)
+             launch[op].append(f'{op}_kernel_{gi}<<<grid_of(E, {len(sel)}), 128, 0, st>>>(__VA_ARGS__);')
+     macros = ''.join(f'#define LAUNCH_{op}(...) ' + ' '.join(v) + '\n' for op, v in launch.items())
+-    cu = _CU.replace('KERNELS', k + '\n' + macros).replace('RUN', str(run))
++    cu = _fingerprint() + _CU.replace('KERNELS', k + '\n' + macros).replace('RUN', str(run))
+     cpp = (_CPP.replace('DOUT', str(L.do)).replace('D1', str(L.d1)).replace('D2', str(L.d2))
+            .replace('NW', str(L.nw)))
+     return L, cu, cpp
+@@ -630,6 +662,11 @@ def build(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, s
+     """Generate, compile (cached on disk by content) and load one layer's kernels; returns (layer, _Ext)."""
+     L, cu, cpp = generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)
+     h = hashlib.sha1((cu + cpp).encode()).hexdigest()[:12]
++    with _GEN_LOCK:
++        return L, _load(h, cu, cpp, verbose)
++
++
++def _load(h, cu, cpp, verbose):
+     if h not in _CACHE:
+         from torch.utils.cpp_extension import load_inline
+         reg = _registry()
+@@ -638,7 +675,7 @@ def build(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, s
+                                extra_cuda_cflags=['-O3', '-lineinfo'],
+                                extra_ldflags=[reg, '-Wl,-rpath,' + os.path.dirname(reg)])
+         _CACHE[h] = _Ext(h)
+-    return L, _CACHE[h]
++    return _CACHE[h]
+ 
+ 
+ def loaded_libraries():
+diff --git a/flashTP_e3nn/flashTP.py b/flashTP_e3nn/flashTP.py
+index 5795c48..f4354da 100644
+--- a/flashTP_e3nn/flashTP.py
++++ b/flashTP_e3nn/flashTP.py
+@@ -55,6 +55,8 @@ def uvu_TP(
+     """
+     import os
+     backend = backend or os.environ.get("FLASHTP_BACKEND", "flashtp")
++    if backend == "codegen" and dtype != torch.float32:
++        logger.warning("FLASHTP_BACKEND=codegen supports float32 only; using FlashTP's own kernels for %s", dtype)
+     if backend == "codegen" and dtype == torch.float32:
+         from .codegen import GeneratedUvuTP
+         logger.info("Using generated kernels (flashTP_e3nn.codegen)%s", " for TorchScript/LAMMPS" if use_lammps else "")
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index 05d5b26..c371501 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -5,11 +5,16 @@
+     training uses), against e3nn's TensorProduct + index_add_ in float64, for several irreps (l up to 3, 32 and 64
+     channels), random graphs with unsorted and sorted destinations;
+   * TorchScript: torch.jit.script(GeneratedUvuTP) gives the eager result;
+-  * channel counts that are not multiples of 32 are refused (ValueError), and calls with wrong shapes raise;
++  * channel counts that are not multiples of 32 and run lengths outside 1-64 are refused (ValueError), calls with
++    wrong shapes raise, and FLASHTP_GEN_CHECK_INDICES=1 refuses out-of-range edge indices;
+   * flashtp_gen::radial_tp against tp(x, y, s * h @ W): output and gradients for x, y, h, W, chunk sizes from 1 edge
+     to all edges, with and without the W gradient requested; an empty edge list (forward and backward); refusal of
+-    a second derivative.
++    a second derivative;
++  * the register-cache-off and single-kernel code paths (cache_k=0, split=True/False) against e3nn.
+ Run: python tests/test_codegen.py   (or pytest tests/test_codegen.py). Exit status 1 on any failure."""
++import functools
++import os
++import subprocess
+ import sys
+ 
+ import torch
+@@ -65,6 +70,26 @@ def check(name, value, tol):
+         failures.append(name)
+ 
+ 
++def enforced(fn):
++    """A test function fails (AssertionError, so pytest reports it) if any of its checks failed."""
++    @functools.wraps(fn)
++    def run():
++        n = len(failures)
++        fn()
++        assert len(failures) == n, f'failed checks: {failures[n:]}'
++    return run
++
++
++def raises(fn, exc, text):
++    """True if fn() raises exc with `text` in its message."""
++    try:
++        fn()
++    except exc as e:
++        return text in str(e)
++    return False
++
++
++@enforced
+ def test_tp_against_e3nn():
+     g = torch.Generator(device=DEV).manual_seed(0)
+     for i1s, i2s, lmax, N, E in CASES:
+@@ -88,9 +113,40 @@ def test_tp_against_e3nn():
+                 outs[tag] = [t.detach().double() for t in (o, ga, gb, gc, ha, hb, hc, hg)]
+             tag = f'{i1s} x {i2s}, sorted={sort}'
+             for k, nm in enumerate(('out', 'd/din1', 'd/din2', 'd/dw', 'dd/din1', 'dd/din2', 'dd/dw', 'dd/dgout')):
+-                check(f'tp vs e3nn {nm} [{tag}]', rel(outs['gen'][k], outs['e3nn'][k]), 2e-5)
++                check(f'tp vs e3nn {nm} [{tag}]', rel(outs['gen'][k], outs['e3nn'][k]), 2e-6)
+ 
+ 
++@enforced
++def test_uncached_and_unsplit():
++    """The code paths the default thresholds never select for SevenNet layers: dL/dO reloaded per path instead of
++    kept in registers (cache_k=0), and one kernel for all irreps (split=False) or one per irrep for every op (split=True); compared with e3nn like above."""
++    g = torch.Generator(device=DEV).manual_seed(3)
++    i1s, i2s, lmax, N, E = CASES[2]
++    i1, i2, io, ins = uvu(i1s, i2s, lmax)
++    ref = reference(i1, i2, io, ins).double()
++    src, dst = graph(N, E, True, g)
++    r = lambda *s: torch.randn(*s, generator=g, device=DEV, dtype=torch.float64)
++    x, y, w = r(N, i1.dim), r(E, i2.dim), r(E, ref.weight_numel)
++    gout, v, u = r(N, io.dim), r(N, i1.dim), r(N, io.dim)
++
++    def run(fn, dt):
++        a, b, c, go = (t.to(dt).clone().requires_grad_() for t in (x, y, w, gout))
++        o = fn(a, b, c)
++        ga, gb, gc = torch.autograd.grad(o, (a, b, c), go, create_graph=True)
++        loss = (ga * v.to(dt)).sum() + gb.square().sum() + gc.square().sum() + (o * u.to(dt)).sum()
++        return [t.detach().double() for t in (o, ga, gb, gc) + torch.autograd.grad(loss, (a, b, c, go))]
++
++    want = run(lambda a, b, c: torch.zeros(N, io.dim, dtype=a.dtype, device=DEV).index_add(
++        0, dst.long(), ref(a[src.long()], b, c)), torch.float64)
++    for tag, kw in (('cache_k=0', dict(cache_k=0)), ('split=False', dict(split=False)), ('split=True', dict(split=True)),
++                    ('cache_k=0, split=False', dict(cache_k=0, split=False))):
++        mod = codegen.GeneratedUvuTP(i1, i2, io, ins, **kw).to(DEV)
++        got = run(lambda a, b, c: mod(a, b, c, src, dst), torch.float32)
++        for k, nm in enumerate(('out', 'd/din1', 'd/din2', 'd/dw', 'dd/din1', 'dd/din2', 'dd/dw', 'dd/dgout')):
++            check(f'{tag} vs e3nn {nm}', rel(got[k], want[k]), 2e-6)
++
++
++@enforced
+ def test_torchscript():
+     i1, i2, io, ins = uvu(*CASES[1][:3])
+     mod = codegen.GeneratedUvuTP(i1, i2, io, ins).to(DEV)
+@@ -103,6 +159,7 @@ def test_torchscript():
+     check('TorchScript vs eager (atomics: last-bit differences)', rel(sm(x, y, w, src, dst), mod(x, y, w, src, dst)), 1e-6)
+ 
+ 
++@enforced
+ def test_radial_tp():
+     g = torch.Generator(device=DEV).manual_seed(2)
+     i1, i2, io, ins = uvu(*CASES[1][:3])
+@@ -112,12 +169,12 @@ def test_radial_tp():
+     src, dst = graph(N, E, True, g)
+     r = lambda *s: torch.randn(*s, generator=g, device=DEV)
+     x, y, h, W, gout = r(N, i1.dim), r(E, i2.dim), r(E, H), r(H, P), r(N, io.dim)
+-    s = H ** -0.5
++    s = 0.3   # not a power of two, so s * (h @ W) and h @ (s * W) round differently
+ 
+     def grads(fn, E_=E):
+         t = [a.clone().requires_grad_() for a in (x, y[:E_], h[:E_], W)]
+         o = fn(*t)
+-        return [o.detach()] + list(torch.autograd.grad(o, t, gout, allow_unused=True))
++        return [o.detach()] + list(torch.autograd.grad(o, t, gout))
+ 
+     ref = grads(lambda a, b, c, d: torch.ops.flashtp_gen.tp(key, a, b, s * c @ d, src, dst))
+     for chunk in (1, 7, 128, 899, 900, 10 ** 9):
+@@ -130,38 +187,57 @@ def test_radial_tp():
+     gx, gy, gh = torch.autograd.grad(o, t, gout)
+     for k, (nm, val) in enumerate((('d/dx', gx), ('d/dy', gy), ('d/dh', gh))):
+         check(f'radial_tp, W frozen, {nm}', rel(val, ref[k + 1]), 2e-6)
+-    # empty edge list: zero output, zero gradients
++    # empty edge list: zero output, every gradient defined and zero
+     t = [a.clone().requires_grad_() for a in (x, y[:0], h[:0], W)]
+     e0 = torch.ops.flashtp_gen.radial_tp(key, t[0], t[1], t[2], t[3], s, src[:0], dst[:0], 64)
+-    g0 = torch.autograd.grad(e0, t, gout, allow_unused=True)
++    g0 = torch.autograd.grad(e0, t, gout)
++    check('radial_tp, no edges: every gradient defined', float(sum(q is None for q in g0)), 0.0)
+     check('radial_tp, no edges: zero output and gradients',
+-          max([float(e0.abs().max())] + [float(q.abs().max()) for q in g0 if q is not None and q.numel()]), 0.0)
+-    # a second derivative is refused, not silently wrong
++          max([float(e0.abs().max())] + [float(q.abs().max()) for q in g0 if q.numel()]), 0.0)
++    # a second derivative is refused with the operator's message, not silently wrong
+     t = [a.clone().requires_grad_() for a in (x, y, h, W)]
+     o = torch.ops.flashtp_gen.radial_tp(key, t[0], t[1], t[2], t[3], s, src, dst, 128)
+-    try:
+-        torch.autograd.grad(o, t, gout, create_graph=True)
+-        check('radial_tp refuses create_graph', 1.0, 0.0)
+-    except RuntimeError:
+-        check('radial_tp refuses create_graph', 0.0, 0.0)
++    ok = raises(lambda: torch.autograd.grad(o, t, gout, create_graph=True), RuntimeError, 'first derivatives only')
++    check('radial_tp refuses create_graph', 0.0 if ok else 1.0, 0.0)
+     # wrong shapes raise (another layer's weight count)
+-    try:
+-        torch.ops.flashtp_gen.radial_tp(key, x, y, h, W[:, :-1].contiguous(), s, src, dst, 128)
+-        check('radial_tp refuses a wrong weight count', 1.0, 0.0)
+-    except RuntimeError:
+-        check('radial_tp refuses a wrong weight count', 0.0, 0.0)
++    ok = raises(lambda: torch.ops.flashtp_gen.radial_tp(key, x, y, h, W[:, :-1].contiguous(), s, src, dst, 128),
++                RuntimeError, 'wl must be')
++    check('radial_tp refuses a wrong weight count', 0.0 if ok else 1.0, 0.0)
+ 
+ 
+-def test_refuses_partial_warps():
++@enforced
++def test_refusals():
+     i1, i2, io, ins = uvu('40x0e+8x1o', '1x0e+1x1o', 1)
+-    try:
+-        codegen.GeneratedUvuTP(i1, i2, io, ins)
+-        check('channels not multiple of 32 refused', 1.0, 0.0)
+-    except ValueError:
+-        check('channels not multiple of 32 refused', 0.0, 0.0)
++    ok = raises(lambda: codegen.GeneratedUvuTP(i1, i2, io, ins), ValueError, 'multiple')
++    check('channels not multiple of 32 refused', 0.0 if ok else 1.0, 0.0)
++    i1, i2, io, ins = uvu(*CASES[0][:3])
++    ok = raises(lambda: codegen.GeneratedUvuTP(i1, i2, io, ins, run=0), ValueError, 'run must be')
++    check('run = 0 refused', 0.0 if ok else 1.0, 0.0)
++    ok = raises(lambda: codegen.GeneratedUvuTP(i1, i2, io, ins, run=65), ValueError, 'run must be')
++    check('run = 65 refused', 0.0 if ok else 1.0, 0.0)
++
++
++@enforced
++def test_index_check():
++    """With FLASHTP_GEN_CHECK_INDICES=1 an out-of-range edge index raises (checked in a fresh process: the setting
++    is read once)."""
++    code = ("import torch, sys; sys.path.insert(0, %r); import test_codegen as t; i1, i2, io, ins = t.uvu(*t.CASES[0][:3]); "
++            "m = t.codegen.GeneratedUvuTP(i1, i2, io, ins).to('cuda'); N, E = 64, 100; "
++            "src = torch.zeros(E, dtype=torch.int32, device='cuda'); dst = src.clone(); dst[5] = N; "
++            "m(torch.randn(N, i1.dim, device='cuda'), torch.randn(E, i2.dim, device='cuda'), "
++            "torch.randn(E, t.reference(i1, i2, io, ins).weight_numel, device='cuda'), src, dst)") % os.path.dirname(
++                os.path.abspath(__file__))
++    r = subprocess.run([sys.executable, '-c', code], env=dict(os.environ, FLASHTP_GEN_CHECK_INDICES='1'),
++                       capture_output=True, text=True)
++    check('out-of-range index refused with FLASHTP_GEN_CHECK_INDICES=1',
++          0.0 if (r.returncode != 0 and 'out of range' in r.stderr) else 1.0, 0.0)
+ 
+ 
+ if __name__ == '__main__':
+-    test_tp_against_e3nn(); test_torchscript(); test_radial_tp(); test_refuses_partial_warps()
++    for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_refusals, test_index_check):
++        try:
++            t()
++        except AssertionError as e:
++            print('FAIL', t.__name__, e)
+     print(f'{len(failures)} failure(s)')
+     sys.exit(1 if failures else 0)
+diff --git a/tests/test_streams.py b/tests/test_streams.py
+index 1a84e6b..6c03bcc 100644
+--- a/tests/test_streams.py
++++ b/tests/test_streams.py
+@@ -170,9 +170,13 @@ def run(test):
+ 
+ 
+ def main():
+-    test = sys.argv[1] if len(sys.argv) > 1 else 'all'
++    """`all` reports every test (stock FlashTP is expected to fail several: this is the reproducer). `all --strict`
++    exits with status 1 if any test failed to run or any error against e3nn exceeds 1e-5 (skipped tests pass)."""
++    args = [a for a in sys.argv[1:] if a != '--strict']
++    test = args[0] if args else 'all'
+     if test != 'all':
+         return run(test)
++    bad = []
+     for t in TESTS:
+         try:
+             p = subprocess.run([sys.executable, os.path.abspath(__file__), t], capture_output=True, text=True,
+@@ -180,11 +184,20 @@ def main():
+             lines = [l for l in p.stdout.splitlines() if l.startswith('RESULT ')]
+             if lines:
+                 print(lines[-1], flush=True)
++                d = json.loads(lines[-1][7:])
++                errs = {k: v for k, v in d.items() if k.startswith('relerr') and k != 'relerr_vs_capture_inputs'}
++                if d.get('failed') or any(v > 1e-5 for v in errs.values()):
++                    bad.append(t)
+             else:
+                 err = [l for l in p.stderr.splitlines() if l.strip()]
+                 emit(t, failed=True, returncode=p.returncode, last_error=' | '.join(err[-3:])[-600:])
++                bad.append(t)
+         except subprocess.TimeoutExpired:
+             emit(t, failed=True, last_error='timeout 900 s')
++            bad.append(t)
++    print(f'{len(bad)} test(s) failed or above 1e-5: {bad}', flush=True)
++    if '--strict' in sys.argv and bad:
++        sys.exit(1)
+ 
+ 
+ if __name__ == '__main__':
+-- 
+2.54.0 (Apple Git-157)
+

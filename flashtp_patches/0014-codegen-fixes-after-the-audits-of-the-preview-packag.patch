@@ -1,0 +1,215 @@
+From 887ddd746f72e64bb88c276fca612a213811c6a5 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Thu, 19 Nov 2026 23:07:17 +0900
+Subject: [PATCH 14/15] codegen: fixes after the audits of the preview package
+
+- the shared op library is built under a name that carries the toolchain fingerprint (PyTorch, CUDA, GPU arch,
+  CPU architecture, C++ ABI), like the layer libraries, so environments sharing one TORCH_EXTENSIONS_DIR cannot load
+  each other's build; the fingerprint now also names the CPU architecture and the C++ ABI
+- FLASHTP_RADIAL_FALLBACK (0 or 1), FLASHTP_RADIAL_FALLBACK_BYTES (whole number >= 0) and
+  FLASHTP_RADIAL_FALLBACK_FRACTION (0 to 1) are checked; a malformed value raises instead of being read as 0 or as
+  an unbounded cap; an empty value means unset
+- edges without nodes (and radial_mlp_tp_out with edges but no output rows) are refused before any launch
+- the backward of tp, radial_tp and radial_mlp_tp returns no gradients when none flows in
+- a layer without tensor-product paths is refused at generation
+- tests: test_guards (malformed settings, edges without nodes, empty layer, op library name)
+---
+ flashTP_e3nn/codegen.py | 47 +++++++++++++++++++++++++++++++++++------
+ tests/test_codegen.py   | 43 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 82 insertions(+), 8 deletions(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index 537a27c..a53d2b0 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -340,9 +340,12 @@ _REGISTRY_CPP = r"""
+ #include <ATen/cuda/CUDAContext.h>
+ #include <c10/cuda/CUDAGuard.h>
+ #include <c10/cuda/CUDAException.h>
++#include <cerrno>
+ #include <climits>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <string>
+ #include <mutex>
+ #include <string>
+ #include <unordered_map>
+@@ -388,6 +391,7 @@ int64_t chk_call(const Entry& e, const Tensor& in1, const Tensor& in2, const Ten
+   TORCH_CHECK(E <= INT_MAX - 1024, "flashtp_gen: too many edges for 32-bit edge indices (", E, ")");
+   chk_2d(in2, "in2", E, e.d2, in1);
+   chk_i(src, "src", E, in1); chk_i(dst, "dst", E, in1);
++  TORCH_CHECK(E == 0 || in1.size(0) > 0, "flashtp_gen: ", E, " edges but no nodes");
+   // Contract: 0 <= src, dst < in1.size(0). Checking the values costs a device-to-host copy, so it is done only with
+   // FLASHTP_GEN_CHECK_INDICES=1 (debugging); out-of-range indices otherwise give out-of-bounds device accesses.
+   static const bool check_idx = [] { const char* v = std::getenv("FLASHTP_GEN_CHECK_INDICES"); return v && v[0] == '1'; }();
+@@ -473,6 +477,7 @@ class Tp : public torch::autograd::Function<Tp> {
+     return op_fwd(key, in1, in2, w, src, dst);
+   }
+   static tensor_list backward(AutogradContext* ctx, tensor_list g) {
++    if (!g[0].defined()) return {Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor()};   // no gradient flows in
+     auto s = ctx->get_saved_variables();
+     const std::string key = ctx->saved_data["key"].toStringRef();
+     auto r = TpBwd::apply(key, s[0], s[1], s[2], g[0].contiguous(), s[3], s[4]);
+@@ -513,6 +518,7 @@ class RadialTp : public torch::autograd::Function<RadialTp> {
+     // the backward runs raw kernels: refuse to be differentiated again (training needs second derivatives)
+     TORCH_CHECK(!at::GradMode::is_enabled(), "flashtp_gen::radial_tp: first derivatives only (energy, forces, "
+                 "stress); use flashtp_gen::tp for training");
++    if (!g[0].defined()) return tensor_list(9);   // no gradient flows in: none flows out
+     auto s_ = ctx->get_saved_variables();
+     Tensor in1 = s_[0], in2 = s_[1], h = s_[2], wl = s_[3], src = s_[4], dst = s_[5];
+     const std::string key = ctx->saved_data["key"].toStringRef();
+@@ -557,17 +563,35 @@ Tensor op_radial_tp(std::string key, Tensor in1, Tensor in2, Tensor h, Tensor wl
+ // both hidden layers and the per-edge weights are recomputed chunk by chunk. Hidden layer i: x -> silu(x @ (a_i w_i))
+ // * b_i (a_i = (h_in var_in)^-1/2, b_i = normalize2mom constant * var_out^1/2); last layer: x @ (scale wl).
+ // First derivatives only (inference: energy, forces, stress).
++static inline const char* env_value(const char* name) {   // unset or empty: nullptr
++  const char* v = std::getenv(name);
++  return (v && v[0]) ? v : nullptr;
++}
+ static inline bool fallback_enabled() {   // read per call, so tests can compare both paths in one process
+-  const char* v = std::getenv("FLASHTP_RADIAL_FALLBACK");
+-  return !(v && v[0] == '0');
++  const char* v = env_value("FLASHTP_RADIAL_FALLBACK");
++  if (!v) return true;
++  const std::string s(v);
++  TORCH_CHECK(s == "0" || s == "1", "flashtp_gen: FLASHTP_RADIAL_FALLBACK must be 0 or 1, got '", s, "'");
++  return s == "1";
+ }
+ // Largest number of bytes one convolution may keep for the one-chunk fallback: a fraction of the GPU's total memory
+ // (FLASHTP_RADIAL_FALLBACK_FRACTION, default 0.05), or a fixed number of bytes (FLASHTP_RADIAL_FALLBACK_BYTES, which
+ // takes precedence). Total, not free, memory, so the choice is the same at every step of a run. Read per call.
+ static inline int64_t fallback_cap_bytes(const c10::Device& dev) {
+-  if (const char* v = std::getenv("FLASHTP_RADIAL_FALLBACK_BYTES")) return std::strtoll(v, nullptr, 10);
++  if (const char* v = env_value("FLASHTP_RADIAL_FALLBACK_BYTES")) {
++    char* end = nullptr; errno = 0;
++    const long long b = std::strtoll(v, &end, 10);
++    TORCH_CHECK(end != v && *end == '\0' && errno == 0 && b >= 0,
++                "flashtp_gen: FLASHTP_RADIAL_FALLBACK_BYTES must be a whole number of bytes >= 0, got '", v, "'");
++    return (int64_t)b;
++  }
+   double frac = 0.05;
+-  if (const char* v = std::getenv("FLASHTP_RADIAL_FALLBACK_FRACTION")) frac = std::strtod(v, nullptr);
++  if (const char* v = env_value("FLASHTP_RADIAL_FALLBACK_FRACTION")) {
++    char* end = nullptr; errno = 0;
++    frac = std::strtod(v, &end);
++    TORCH_CHECK(end != v && *end == '\0' && errno == 0 && std::isfinite(frac) && frac >= 0.0 && frac <= 1.0,
++                "flashtp_gen: FLASHTP_RADIAL_FALLBACK_FRACTION must be a number from 0 to 1, got '", v, "'");
++  }
+   const auto* prop = at::cuda::getDeviceProperties(dev.index());
+   return (int64_t)(frac * (double)prop->totalGlobalMem);
+ }
+@@ -588,6 +612,7 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     const int64_t rows = n_out < 0 ? in1.size(0) : n_out;
+     TORCH_CHECK(rows <= in1.size(0), "radial_mlp_tp_out: n_out (", rows, ") exceeds the number of input nodes (",
+                 in1.size(0), ")");
++    TORCH_CHECK(E == 0 || rows > 0, "radial_mlp_tp_out: ", E, " edges but no output rows");
+     static const bool check_idx = [] { const char* v = std::getenv("FLASHTP_GEN_CHECK_INDICES"); return v && v[0] == '1'; }();
+     if (check_idx && E > 0 && rows < in1.size(0)) {
+       const int64_t hi = dst.max().item<int64_t>();
+@@ -639,6 +664,7 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+   static tensor_list backward(AutogradContext* ctx, tensor_list g) {
+     TORCH_CHECK(!at::GradMode::is_enabled(), "flashtp_gen::radial_mlp_tp: first derivatives only (energy, forces, "
+                 "stress); use flashtp_gen::tp for training");
++    if (!g[0].defined()) return tensor_list(16);  // no gradient flows in: none flows out
+     auto v = ctx->get_saved_variables();
+     Tensor in1 = v[0], in2 = v[1], basis = v[2], w1 = v[3], w2 = v[4], wl = v[5], src = v[6], dst = v[7];
+     const std::string key = ctx->saved_data["key"].toStringRef();
+@@ -763,7 +789,10 @@ def _fingerprint():
+     arch = os.environ.get('TORCH_CUDA_ARCH_LIST', '')
+     if not arch and torch.cuda.is_available():
+         arch = '%d.%d' % torch.cuda.get_device_capability()
+-    return f'// flashtp_gen build: torch {torch.__version__}, cuda {torch.version.cuda}, arch {arch}\n'
++    import platform
++    abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
++    return (f'// flashtp_gen build: torch {torch.__version__}, cuda {torch.version.cuda}, arch {arch}, '
++            f'{platform.machine()}, cxx11 abi {abi}\n')
+ 
+ 
+ def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None):
+@@ -778,6 +807,8 @@ def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True
+ def _generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k):
+     global STAGE, MAXV, SEL, SUF, CACHE_K
+     L = _Layer(irreps_in1, irreps_in2, irreps_out, instructions)
++    if not L.paths:
++        raise ValueError('codegen: the layer has no tensor-product path (empty instructions)')
+     STAGE = stage
+     MAXV = max([p['kv'] for p in L.paths] + [p['iv'] for p in L.paths])
+     by_irrep = {}
+@@ -810,8 +841,10 @@ def _registry():
+     """Compile (once) and load the shared op library; returns its path."""
+     if not _REGISTRY:
+         from torch.utils.cpp_extension import load_inline
+-        _REGISTRY.append(load_inline(name='flashtp_gen_registry', cpp_sources=_REGISTRY_CPP, is_python_module=False,
+-                                     with_cuda=True, extra_cflags=['-O3']))
++        src = _fingerprint() + _REGISTRY_CPP    # the name carries the toolchain, as the layer libraries' names do
++        name = 'flashtp_gen_registry_' + hashlib.sha1(src.encode()).hexdigest()[:12]
++        _REGISTRY.append(load_inline(name=name, cpp_sources=src, is_python_module=False, with_cuda=True,
++                                     extra_cflags=['-O3']))
+     return _REGISTRY[0]
+ 
+ 
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index ddd7f21..6d51d4a 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -461,6 +461,47 @@ def test_refusals():
+     check('run = 65 refused', 0.0 if ok else 1.0, 0.0)
+ 
+ 
++@enforced
++def test_guards():
++    """Malformed fallback settings are refused (not read as 0); edges without nodes are refused; an empty layer is
++    refused at generation; the shared op library's name carries the toolchain fingerprint."""
++    from e3nn.nn import FullyConnectedNet
++    i1, i2, io, ins = uvu(*CASES[0][:3])
++    ok = raises(lambda: codegen.generate(i1, i2, io, []), ValueError, 'no tensor-product path')
++    check('empty layer refused', 0.0 if ok else 1.0, 0.0)
++    key = codegen.build(i1, i2, io, ins)[1].key
++    reg = os.path.basename(codegen.loaded_libraries()[0])
++    check('op library name carries a fingerprint hash', 0.0 if reg.startswith('flashtp_gen_registry_') else 1.0, 0.0)
++    P = reference(i1, i2, io, ins).weight_numel
++    g = torch.Generator(device=DEV).manual_seed(7)
++    N, E, NB = 16, 50, 8
++    fc = FullyConnectedNet([NB, 16, 16, P], torch.nn.functional.silu).to(DEV)
++    src, dst = graph(N, E, True, g)
++    r = lambda *sh: torch.randn(*sh, generator=g, device=DEV)
++    x, y, basis = r(N, i1.dim), r(E, i2.dim), r(E, NB)
++    w1, w2, wl, a1, b1, a2, b2, sc = mlp_args(fc)
++    call = lambda xx=x: torch.ops.flashtp_gen.radial_mlp_tp(key, xx, y, basis, w1, w2, wl, a1, b1, a2, b2, sc, src, dst,
++                                                            10 ** 6)
++    saved = {k: os.environ.pop(k, None) for k in ('FLASHTP_RADIAL_FALLBACK', 'FLASHTP_RADIAL_FALLBACK_BYTES',
++                                                    'FLASHTP_RADIAL_FALLBACK_FRACTION')}
++    try:
++        for var, val in (('FLASHTP_RADIAL_FALLBACK', 'yes'), ('FLASHTP_RADIAL_FALLBACK_BYTES', '1G'),
++                         ('FLASHTP_RADIAL_FALLBACK_BYTES', '-5'), ('FLASHTP_RADIAL_FALLBACK_FRACTION', '5%'),
++                         ('FLASHTP_RADIAL_FALLBACK_FRACTION', 'nan'), ('FLASHTP_RADIAL_FALLBACK_FRACTION', '2')):
++            os.environ[var] = val
++            check(f'{var}={val} refused', 0.0 if raises(call, RuntimeError, var) else 1.0, 0.0)
++            del os.environ[var]
++        os.environ['FLASHTP_RADIAL_FALLBACK_FRACTION'] = ''          # empty = unset: the default applies
++        check('empty FLASHTP_RADIAL_FALLBACK_FRACTION = default', rel(call(), call()), 0.0)
++        del os.environ['FLASHTP_RADIAL_FALLBACK_FRACTION']
++    finally:
++        for k, v in saved.items():
++            if v is not None:
++                os.environ[k] = v
++    ok = raises(lambda: call(x[:0]), RuntimeError, 'no nodes')
++    check('edges without nodes refused', 0.0 if ok else 1.0, 0.0)
++
++
+ @enforced
+ def test_index_check():
+     """With FLASHTP_GEN_CHECK_INDICES=1 an out-of-range edge index raises (checked in a fresh process: the setting
+@@ -480,7 +521,7 @@ def test_index_check():
+ if __name__ == '__main__':
+     for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_radial_mlp_tp,
+               test_radial_mlp_tp_fallback, test_radial_mlp_tp_general, test_radial_mlp_tp_out, test_refusals,
+-              test_index_check):
++              test_guards, test_index_check):
+         try:
+             t()
+         except AssertionError as e:
+-- 
+2.54.0 (Apple Git-157)
+

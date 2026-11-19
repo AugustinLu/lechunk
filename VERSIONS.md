@@ -1,0 +1,64 @@
+# Tested setups and checks
+
+## Software and GPUs
+
+| GPU | PyTorch | CUDA toolkit | e3nn | SevenNet | LAMMPS |
+|---|---|---|---|---|---|
+| GH200 120 GB (sm_90), 1 to 256 GPUs | 2.5.1+cu124 | 12.4, gcc 11.4 | 0.6.0 | SevenNet-Polar public main `a22a125` (0.12.2.dev0) | stable 2 Aug 2023 update 3, `sevenn patch_lammps --flashTP` |
+| A100-SXM4 40 GB (sm_80) | 2.5.1+cu121 | 12.0, gcc 12.2 | 0.6.0 | 0.12.2.dev0 | same |
+| RTX PRO 6000 Blackwell Max-Q 96 GB (sm_120) | 2.11.0+cu128 | 12.8 (conda), gcc 13.3 | 0.6.0 | SevenNet-Polar `a22a125` | same |
+| RTX PRO 5000 Blackwell 48 GB (sm_120) | 2.11.0+cu130 | 13.0 | – | 0.12.2.dev0 (a SevenNet fork) | SevenNet-Polar's LAMMPS sources, same patch |
+| RTX 4090 24 GB (sm_89) | 2.5.1+cu121 | 12.4 | 0.6.0 | SevenNet-Polar `a22a125` | stable 2 Aug 2023 update 3, same patch |
+| TITAN V 12 GB (sm_70) | 2.6.0+cu124 | – | 0.5.5 | SevenNet-Polar `a22a125` | same |
+
+What ran with which code:
+
+- **Earlier branch commits** (`4426af6` to `6188335`): every row above, including all MD and multi-GPU results below.
+  The later commits change only `codegen.py` (the one-chunk fallback and its cap, then the audit fixes of this
+  package) and its tests.
+- **`e07067e`** (the head before this package's audit fixes): on the RTX PRO 6000, the SevenNet-omni size ladder
+  (deploy and LAMMPS, through the study's own job script; its stock arm was an untouched FlashTP 0.1.0 install,
+  whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
+  `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
+  at `45db706`.
+- **This package** (FlashTP head `8482629`): the FlashTP head and the `lechunk/` scripts include fixes made after the
+  audits of the package (two rounds, CHANGES.md). The zip was tested as sent on one RTX PRO 5000 Blackwell (torch 2.11+cu130,
+  SevenNet 0.12.2.dev0, CUDA 13.0; FlashTP built from `flashtp/` with pip, `examples/01`-`05` run as written):
+  - `01`: all tests passed (`test_codegen.py` 0 failures, including the new guards; `test_streams.py` 0 failed with
+    FlashTP's kernels and with the generated ones);
+  - `02` (SevenNet-0, chunk 4,096 edges): 11 comparisons within tolerance, forces within 2.6e-6 eV/Å, radial-weight
+    gradients within 3.6e-7 relative, peak memory of a model call 644 MB against 5,850 MB unchunked at 6,144 atoms;
+  - `03`: the three deployments of `7net-0` (by pretrained name);
+  - `04`-`05` (up to 20,736 atoms, as far as the test went): the same step-0 energies in all three (to the printed digits), pressures within
+    0.02 bar, and LeChunk at 6,187 MiB against 18,277 (generated kernels) and 19,417 (stock) at 20,736 atoms.
+  The CPU tests of the training path pass as well.
+
+**Not tested yet**: upstream SevenNet from PyPI (`pip install sevenn`, 0.12.x or 0.13.x), other LAMMPS versions, AMD
+GPUs. These are good first things to try.
+
+## What was checked
+
+- **Operators** (`flashtp/tests/test_codegen.py`, `test_streams.py`): 0 failures on the RTX PRO 6000 (220 checks at
+  `45db706`) and on the TITAN V with the fallback tests (`0077682`, `e07067e`); comparisons with float64 e3nn within
+  5.4e-7.
+- **Models** (`lechunk/radial_chunk_check.py`): LeChunk against the same model without chunking, forces within
+  7.6e-6 eV/Å (SevenNet-PM-S, 96 and 768 atoms), radial-weight gradients within 5.1e-7 relative; in a Python force
+  call on the TITAN V, within 9.2e-6 eV/Å (PM-S) and 2.6e-6 eV/Å (SevenNet-0), with the fallback on and off.
+- **Training** (`lechunk/radial_chunk_train_check.py`): parameter gradients of an energy + force + stress loss within
+  4.1e-15 relative of the unchunked model (float64, CPU), within 6.6e-7 in float32 on a TITAN V.
+- **MD**: stock FlashTP and LeChunk agree in box, density, temperature, pressure and NVE drift within 1.3 combined
+  standard errors (3 seeds each, SevenNet-PM-S, ZrO2, A100); same thermo at equal size in the capacity runs.
+- **Several GPUs** (`pair_style e3gnn/parallel`): LeChunk on up to 256 GH200; weak-scaling efficiency from 8 to 256
+  GPUs 88.0% (stock FlashTP: 91.9%). The largest run there (168.6 million atoms) also used an optional pair-style
+  patch (the edge embedding computed once) that is not part of this preview.
+
+## Largest system on one GPU, SevenNet-omni (`mpa`), ZrO2
+
+| GPU | stock FlashTP 0.1.0 | generated kernels | LeChunk | µs per atom-step, stock / LeChunk (at size) |
+|---|---|---|---|---|
+| RTX 4090 24 GB | 4,116 | – | 69,984 | – |
+| RTX PRO 5000 48 GB | 8,748 | 8,748 | 146,004 | 85.8 / 42.9 (6,144) |
+| RTX PRO 6000 Max-Q 96 GB | 20,736 | 20,736 | 292,668 | 78.3 / 40.0 (20,736) |
+
+"Largest" is the largest size that ran in a ladder of n × n × n supercells of the 12-atom cell (n = 4, 6, 8, ...); the
+next size ran out of memory. One run per size, 20 steps: speeds are indicative.

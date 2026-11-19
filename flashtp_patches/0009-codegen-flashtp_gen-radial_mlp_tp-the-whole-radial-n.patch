@@ -1,0 +1,237 @@
+From de62697c2fce5bd327bbb8031aa31c8da5e56212 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Sun, 15 Nov 2026 22:45:04 +0900
+Subject: [PATCH 09/15] codegen: flashtp_gen::radial_mlp_tp, the whole radial
+ network and tensor product over chunks of edges
+
+The two SiLU hidden layers of SevenNet's radial network (e3nn FullyConnectedNet
+[nb, k, k, P]) and its last linear layer run per chunk of edges inside the
+operator and are recomputed in the backward pass, so only the radial basis
+(edges x nb) is kept instead of the hidden activations and per-edge weights.
+First derivatives only (energy, forces, stress).
+
+Test against tp(x, y, FullyConnectedNet(basis)): output and gradients for x, y,
+basis and the three weight matrices within 1.1e-6 relative for chunks of 1 edge
+to all edges; full suite 0 failures (A100, wisteria 10332811).
+---
+ flashTP_e3nn/codegen.py | 107 ++++++++++++++++++++++++++++++++++++++++
+ tests/test_codegen.py   |  57 ++++++++++++++++++++-
+ 2 files changed, 163 insertions(+), 1 deletion(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index 01158da..0f147a2 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -324,6 +324,9 @@ Reg reg_;
+ #   flashtp_gen::radial_tp(str key, in1, in2, h, wl, scale, src, dst, chunk)  w = scale * h @ wl computed per chunk of
+ #                                                   edges and recomputed in the backward pass: memory O(edges x hidden)
+ #                                                   instead of O(edges x weights); first derivatives only (inference)
++#   flashtp_gen::radial_mlp_tp(str key, in1, in2, basis, w1, w2, wl, a1, b1, a2, b2, scale, src, dst, chunk)
++#                                                   the whole radial network (two SiLU hidden layers and the last
++#                                                   linear layer) per chunk: memory O(edges x basis); inference only
+ _REGISTRY_CPP = r"""
+ #include <torch/script.h>
+ #include <torch/autograd.h>
+@@ -542,6 +545,108 @@ Tensor op_radial_tp(std::string key, Tensor in1, Tensor in2, Tensor h, Tensor wl
+   return RadialTp::apply(key, in1.contiguous(), in2.contiguous(), h.contiguous(), wl.contiguous(), scale, src, dst,
+                          chunk);
+ }
++// The whole radial network (e3nn FullyConnectedNet [nb, k1, k2, nw] with SiLU hidden layers, as SevenNet builds it)
++// and the tensor product over chunks of edges: only the radial basis (edges x nb) is kept for the backward pass;
++// both hidden layers and the per-edge weights are recomputed chunk by chunk. Hidden layer i: x -> silu(x @ (a_i w_i))
++// * b_i (a_i = (h_in var_in)^-1/2, b_i = normalize2mom constant * var_out^1/2); last layer: x @ (scale wl).
++// First derivatives only (inference: energy, forces, stress).
++static inline Tensor silu_prime(const Tensor& p) {
++  auto sg = torch::sigmoid(p);
++  return sg * (1 + p * (1 - sg));
++}
++class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
++ public:
++  static Tensor forward(AutogradContext* ctx, std::string key, Tensor in1, Tensor in2, Tensor basis, Tensor w1,
++                        Tensor w2, Tensor wl, double a1, double b1, double a2, double b2, double scale, Tensor src,
++                        Tensor dst, int64_t chunk) {
++    TORCH_CHECK(chunk > 0, "radial_mlp_tp: chunk must be positive");
++    const Entry e = get(key);
++    const int64_t E = chk_call(e, in1, in2, src, dst), d2 = e.d2;
++    chk_2d(basis, "basis", E, basis.dim() == 2 ? basis.size(1) : -1, in1);
++    chk_2d(w1, "w1", basis.size(1), w1.dim() == 2 ? w1.size(1) : -1, in1);
++    chk_2d(w2, "w2", w1.size(1), w2.dim() == 2 ? w2.size(1) : -1, in1);
++    chk_2d(wl, "wl", w2.size(1), e.nw, in1);
++    const at::cuda::OptionalCUDAGuard g(in1.device());
++    auto st = at::cuda::getCurrentCUDAStream();
++    auto out = torch::zeros({in1.size(0), e.dout}, in1.options());
++    auto w1a = w1.detach().mul(a1), w2a = w2.detach().mul(a2), wls = wl.detach().mul(scale);
++    for (int64_t s = 0; s < E; s += chunk) {
++      const int64_t n = std::min(chunk, E - s);
++      auto g1 = at::silu(at::mm(basis.narrow(0, s, n), w1a)).mul_(b1);
++      auto h = at::silu(at::mm(g1, w2a)).mul_(b2);
++      g1 = Tensor();
++      auto wc = at::mm(h, wls);
++      e.f(in1.data_ptr<float>(), in2.data_ptr<float>() + s * d2, wc.data_ptr<float>(), src.data_ptr<int>() + s,
++          dst.data_ptr<int>() + s, out.data_ptr<float>(), (int)n, st);
++      C10_CUDA_KERNEL_LAUNCH_CHECK();
++    }
++    ctx->saved_data["key"] = key; ctx->saved_data["chunk"] = chunk;
++    ctx->saved_data["a1"] = a1; ctx->saved_data["b1"] = b1; ctx->saved_data["a2"] = a2; ctx->saved_data["b2"] = b2;
++    ctx->saved_data["scale"] = scale;
++    ctx->save_for_backward({in1, in2, basis, w1, w2, wl, src, dst});
++    return out;
++  }
++  static tensor_list backward(AutogradContext* ctx, tensor_list g) {
++    TORCH_CHECK(!at::GradMode::is_enabled(), "flashtp_gen::radial_mlp_tp: first derivatives only (energy, forces, "
++                "stress); use flashtp_gen::tp for training");
++    auto v = ctx->get_saved_variables();
++    Tensor in1 = v[0], in2 = v[1], basis = v[2], w1 = v[3], w2 = v[4], wl = v[5], src = v[6], dst = v[7];
++    const std::string key = ctx->saved_data["key"].toStringRef();
++    const int64_t chunk = ctx->saved_data["chunk"].toInt();
++    const double a1 = ctx->saved_data["a1"].toDouble(), b1 = ctx->saved_data["b1"].toDouble();
++    const double a2 = ctx->saved_data["a2"].toDouble(), b2 = ctx->saved_data["b2"].toDouble();
++    const double scale = ctx->saved_data["scale"].toDouble();
++    // needs_input_grad indexes the tensor arguments: in1, in2, basis, w1, w2, wl
++    const bool gb = ctx->needs_input_grad(2), g1w = ctx->needs_input_grad(3), g2w = ctx->needs_input_grad(4),
++               glw = ctx->needs_input_grad(5);
++    const Entry e = get(key);
++    const at::cuda::OptionalCUDAGuard gd(in1.device());
++    auto st = at::cuda::getCurrentCUDAStream();
++    Tensor gout = g[0].contiguous();
++    chk_2d(gout, "gout", in1.size(0), e.dout, in1);
++    auto dIn1 = torch::zeros_like(in1); auto dIn2 = torch::zeros_like(in2);
++    Tensor dB = gb ? torch::empty_like(basis) : Tensor();
++    Tensor dW1 = g1w ? torch::zeros_like(w1) : Tensor(), dW2 = g2w ? torch::zeros_like(w2) : Tensor();
++    Tensor dWl = glw ? torch::zeros_like(wl) : Tensor();
++    const int64_t E = in2.size(0), d2 = in2.size(1);
++    auto w1a = w1.mul(a1), w2a = w2.mul(a2), wls = wl.mul(scale);
++    auto w1aT = w1a.t().contiguous(), w2aT = w2a.t().contiguous(), wlsT = wls.t().contiguous();
++    for (int64_t s = 0; s < E; s += chunk) {
++      const int64_t n = std::min(chunk, E - s);
++      auto bc = basis.narrow(0, s, n);
++      auto p1 = at::mm(bc, w1a);
++      auto g1 = at::silu(p1).mul_(b1);
++      auto p2 = at::mm(g1, w2a);
++      auto h = at::silu(p2).mul_(b2);
++      auto wc = at::mm(h, wls);
++      auto dwc = torch::empty_like(wc);
++      e.b(in1.data_ptr<float>(), in2.data_ptr<float>() + s * d2, wc.data_ptr<float>(), gout.data_ptr<float>(),
++          src.data_ptr<int>() + s, dst.data_ptr<int>() + s, dIn1.data_ptr<float>(), dIn2.data_ptr<float>() + s * d2,
++          dwc.data_ptr<float>(), (int)n, st);
++      C10_CUDA_KERNEL_LAUNCH_CHECK();
++      wc = Tensor();
++      if (glw) dWl.addmm_(h.t(), dwc, 1.0, scale);
++      auto dp2 = at::mm(dwc, wlsT);                         // dL/dh
++      dwc = Tensor(); h = Tensor();
++      dp2.mul_(silu_prime(p2)).mul_(b2);                    // dL/dp2
++      p2 = Tensor();
++      if (g2w) dW2.addmm_(g1.t(), dp2, 1.0, a2);
++      auto dp1 = at::mm(dp2, w2aT);                         // dL/dg1
++      dp2 = Tensor(); g1 = Tensor();
++      dp1.mul_(silu_prime(p1)).mul_(b1);                    // dL/dp1
++      if (g1w) dW1.addmm_(bc.t(), dp1, 1.0, a1);
++      if (gb) { auto dbc = dB.narrow(0, s, n); at::mm_out(dbc, dp1, w1aT); }
++    }
++    return {Tensor(), dIn1, dIn2, dB, dW1, dW2, dWl, Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(),
++            Tensor(), Tensor()};
++  }
++};
++Tensor op_radial_mlp_tp(std::string key, Tensor in1, Tensor in2, Tensor basis, Tensor w1, Tensor w2, Tensor wl,
++                        double a1, double b1, double a2, double b2, double scale, Tensor src, Tensor dst,
++                        int64_t chunk) {
++  return RadialMlpTp::apply(key, in1.contiguous(), in2.contiguous(), basis.contiguous(), w1.contiguous(),
++                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src, dst, chunk);
++}
+ }  // namespace flashtp_gen_impl
+ 
+ // Called by each layer library when it is loaded. A key registered twice must name the same layer (the key is a hash
+@@ -567,6 +672,8 @@ TORCH_LIBRARY(flashtp_gen, m) {
+   m.def("tp(str key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) -> Tensor", &op_tp);
+   m.def("radial_tp(str key, Tensor in1, Tensor in2, Tensor h, Tensor wl, float scale, Tensor src, Tensor dst, "
+         "int chunk) -> Tensor", &op_radial_tp);
++  m.def("radial_mlp_tp(str key, Tensor in1, Tensor in2, Tensor basis, Tensor w1, Tensor w2, Tensor wl, float a1, "
++        "float b1, float a2, float b2, float scale, Tensor src, Tensor dst, int chunk) -> Tensor", &op_radial_mlp_tp);
+ }
+ """
+ 
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index c371501..c29784b 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -10,6 +10,7 @@
+   * flashtp_gen::radial_tp against tp(x, y, s * h @ W): output and gradients for x, y, h, W, chunk sizes from 1 edge
+     to all edges, with and without the W gradient requested; an empty edge list (forward and backward); refusal of
+     a second derivative;
++  * flashtp_gen::radial_mlp_tp (whole radial network per chunk) against tp(x, y, e3nn FullyConnectedNet(basis));
+   * the register-cache-off and single-kernel code paths (cache_k=0, split=True/False) against e3nn.
+ Run: python tests/test_codegen.py   (or pytest tests/test_codegen.py). Exit status 1 on any failure."""
+ import functools
+@@ -205,6 +206,59 @@ def test_radial_tp():
+     check('radial_tp refuses a wrong weight count', 0.0 if ok else 1.0, 0.0)
+ 
+ 
++def mlp_args(fc):
++    """(w1, w2, wl, a1, b1, a2, b2, scale) of an e3nn FullyConnectedNet [nb, k1, k2, nw] with SiLU hidden layers."""
++    h1, h2, last = list(fc.children())
++    ab = []
++    for L in (h1, h2):
++        ab += [(L.h_in * L.var_in) ** -0.5, (1.0 if L.act._is_id else L.act.cst) * L.var_out ** 0.5]
++    return h1.weight, h2.weight, last.weight, *ab, (last.h_in * last.var_in / last.var_out) ** -0.5
++
++
++@enforced
++def test_radial_mlp_tp():
++    """flashtp_gen::radial_mlp_tp (the whole radial network inside the operator) against tp(x, y, fc(basis)) with
++    e3nn's FullyConnectedNet: output and gradients for x, y, basis and the three weight matrices, chunk sizes from 1
++    edge to all edges; frozen weights; refusal of a second derivative."""
++    from e3nn.nn import FullyConnectedNet
++    g = torch.Generator(device=DEV).manual_seed(4)
++    torch.manual_seed(4)
++    i1, i2, io, ins = uvu(*CASES[1][:3])
++    key = codegen.build(i1, i2, io, ins)[1].key
++    P = reference(i1, i2, io, ins).weight_numel
++    N, E, NB = 50, 900, 8
++    fc = FullyConnectedNet([NB, 64, 64, P], torch.nn.functional.silu).to(DEV)
++    src, dst = graph(N, E, True, g)
++    r = lambda *s: torch.randn(*s, generator=g, device=DEV)
++    x, y, basis, gout = r(N, i1.dim), r(E, i2.dim), r(E, NB), r(N, io.dim)
++    params = list(fc.parameters())
++
++    def grads(fn):
++        t = [a.clone().requires_grad_() for a in (x, y, basis)]
++        o = fn(*t)
++        return [o.detach()] + list(torch.autograd.grad(o, t + params, gout))
++
++    ref = grads(lambda a, b, c: torch.ops.flashtp_gen.tp(key, a, b, fc(c), src, dst))
++    w1, w2, wl, a1, b1, a2, b2, sc = mlp_args(fc)
++    for chunk in (1, 7, 128, 899, 10 ** 9):
++        got = grads(lambda a, b, c: torch.ops.flashtp_gen.radial_mlp_tp(key, a, b, c, w1, w2, wl, a1, b1, a2, b2, sc,
++                                                                          src, dst, chunk))
++        for k, nm in enumerate(('out', 'd/dx', 'd/dy', 'd/dbasis', 'd/dW1', 'd/dW2', 'd/dWlast')):
++            check(f'radial_mlp_tp vs tp(fc) {nm} [chunk {chunk}]', rel(got[k], ref[k]), 2e-6)
++    # frozen weights (inference): the input gradients unchanged
++    t = [a.clone().requires_grad_() for a in (x, y, basis)]
++    o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], w1.detach(), w2.detach(), wl.detach(), a1, b1, a2,
++                                            b2, sc, src, dst, 128)
++    for k, (nm, val) in enumerate(zip(('d/dx', 'd/dy', 'd/dbasis'), torch.autograd.grad(o, t, gout))):
++        check(f'radial_mlp_tp, weights frozen, {nm}', rel(val, ref[k + 1]), 2e-6)
++    o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], w1, w2, wl, a1, b1, a2, b2, sc, src, dst, 128)
++    ok = raises(lambda: torch.autograd.grad(o, t, gout, create_graph=True), RuntimeError, 'first derivatives only')
++    check('radial_mlp_tp refuses create_graph', 0.0 if ok else 1.0, 0.0)
++    ok = raises(lambda: torch.ops.flashtp_gen.radial_mlp_tp(key, x, y, basis, w1, w2, wl[:, :-1].contiguous(), a1, b1,
++                                                            a2, b2, sc, src, dst, 128), RuntimeError, 'wl must be')
++    check('radial_mlp_tp refuses a wrong weight count', 0.0 if ok else 1.0, 0.0)
++
++
+ @enforced
+ def test_refusals():
+     i1, i2, io, ins = uvu('40x0e+8x1o', '1x0e+1x1o', 1)
+@@ -234,7 +288,8 @@ def test_index_check():
+ 
+ 
+ if __name__ == '__main__':
+-    for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_refusals, test_index_check):
++    for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_radial_mlp_tp, test_refusals,
++              test_index_check):
+         try:
+             t()
+         except AssertionError as e:
+-- 
+2.54.0 (Apple Git-157)
+

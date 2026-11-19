@@ -1,0 +1,107 @@
+From e07067ef0822cceb5136be442a1a262dc9fef075 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Wed, 18 Nov 2026 19:59:03 +0900
+Subject: [PATCH 13/15] codegen: radial_mlp_tp fallback capped: keep the
+ activations only if they are under 5% of the GPU's total memory
+ (FLASHTP_RADIAL_FALLBACK_FRACTION, or FLASHTP_RADIAL_FALLBACK_BYTES); test of
+ the cap
+
+---
+ flashTP_e3nn/codegen.py | 25 ++++++++++++++++++++-----
+ tests/test_codegen.py   | 22 +++++++++++++++++++++-
+ 2 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index f29a09f..537a27c 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -327,8 +327,10 @@ Reg reg_;
+ #   flashtp_gen::radial_mlp_tp(str key, in1, in2, basis, w1, w2, wl, a1, b1, a2, b2, scale, src, dst, chunk)
+ #                                                   the whole radial network (two SiLU hidden layers and the last
+ #                                                   linear layer) per chunk: memory O(edges x basis); inference only.
+-#                                                   When all edges fit in one chunk, the activations are kept for the
+-#                                                   backward pass instead of recomputed (FLASHTP_RADIAL_FALLBACK=0: off)
++#                                                   When all edges fit in one chunk and what is kept is under 5% of the
++#                                                   GPU's memory, the activations are kept for the backward pass instead
++#                                                   of recomputed (FLASHTP_RADIAL_FALLBACK=0: off;
++#                                                   FLASHTP_RADIAL_FALLBACK_FRACTION / _BYTES: the cap)
+ #   flashtp_gen::radial_mlp_tp_out(..., chunk, n_out) the same, with an output of n_out rows (every dst < n_out): in a
+ #                                                   parallel model the ghost atoms are sources only, so the output
+ #                                                   (and what follows it) needs only the local rows
+@@ -559,6 +561,16 @@ static inline bool fallback_enabled() {   // read per call, so tests can compare
+   const char* v = std::getenv("FLASHTP_RADIAL_FALLBACK");
+   return !(v && v[0] == '0');
+ }
++// Largest number of bytes one convolution may keep for the one-chunk fallback: a fraction of the GPU's total memory
++// (FLASHTP_RADIAL_FALLBACK_FRACTION, default 0.05), or a fixed number of bytes (FLASHTP_RADIAL_FALLBACK_BYTES, which
++// takes precedence). Total, not free, memory, so the choice is the same at every step of a run. Read per call.
++static inline int64_t fallback_cap_bytes(const c10::Device& dev) {
++  if (const char* v = std::getenv("FLASHTP_RADIAL_FALLBACK_BYTES")) return std::strtoll(v, nullptr, 10);
++  double frac = 0.05;
++  if (const char* v = std::getenv("FLASHTP_RADIAL_FALLBACK_FRACTION")) frac = std::strtod(v, nullptr);
++  const auto* prop = at::cuda::getDeviceProperties(dev.index());
++  return (int64_t)(frac * (double)prop->totalGlobalMem);
++}
+ static inline Tensor silu_prime(const Tensor& p) {
+   auto sg = torch::sigmoid(p);
+   return sg * (1 + p * (1 - sg));
+@@ -590,9 +602,12 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
+     auto out = torch::zeros({rows, e.dout}, in1.options());
+     auto w1a = w1.detach().mul(a1), w2a = w2.detach().mul(a2), wls = wl.detach().mul(scale);
+     // One-chunk fallback: when every edge fits in one chunk, chunking saves nothing, so the activations are kept for
+-    // the backward pass (as the ordinary path does) instead of being recomputed there. What is kept is the chunk's own
+-    // workspace, at most the byte budget that set the chunk. FLASHTP_RADIAL_FALLBACK=0 turns it off (always recompute).
+-    const bool keep = E > 0 && E <= chunk && fallback_enabled();
++    // the backward pass (as the ordinary path does) instead of being recomputed there, provided what is kept (both
++    // hidden layers before and after SiLU, and the weights: 4 E (2 k1 + 2 k2 + nw) bytes) stays under the cap above.
++    // The kept tensors of every convolution stay alive until the backward pass, so the cap bounds what each may add.
++    // FLASHTP_RADIAL_FALLBACK=0 turns it off (always recompute).
++    const int64_t keep_bytes = 4 * E * (2 * w1.size(1) + 2 * w2.size(1) + e.nw);
++    const bool keep = E > 0 && E <= chunk && fallback_enabled() && keep_bytes <= fallback_cap_bytes(in1.device());
+     Tensor kp1, kg1, kp2, kh, kwc;
+     for (int64_t s = 0; s < E; s += chunk) {
+       const int64_t n = std::min(chunk, E - s);
+diff --git a/tests/test_codegen.py b/tests/test_codegen.py
+index b06adb1..ddd7f21 100644
+--- a/tests/test_codegen.py
++++ b/tests/test_codegen.py
+@@ -269,7 +269,8 @@ def test_radial_mlp_tp_fallback():
+     """One-chunk fallback of flashtp_gen::radial_mlp_tp: when all edges fit in one chunk, the forward keeps the
+     activations and the backward does not recompute them. Against the same call with FLASHTP_RADIAL_FALLBACK=0 (always
+     recompute): output and every gradient, with the weights trainable or frozen, for one chunk (fallback used) and
+-    several chunks (fallback not used); a second derivative is still refused."""
++    several chunks (fallback not used); a second derivative is still refused; the cap
++    (FLASHTP_RADIAL_FALLBACK_BYTES): the kept bytes are held between forward and backward only when under the cap."""
+     from e3nn.nn import FullyConnectedNet
+     g = torch.Generator(device=DEV).manual_seed(5)
+     torch.manual_seed(5)
+@@ -308,7 +309,26 @@ def test_radial_mlp_tp_fallback():
+         o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], w1, w2, wl, a1, b1, a2, b2, sc, src, dst, E)
+         ok = raises(lambda: torch.autograd.grad(o, t, gout, create_graph=True), RuntimeError, 'first derivatives only')
+         check('radial_mlp_tp fallback refuses create_graph', 0.0 if ok else 1.0, 0.0)
++        # the cap: memory held between forward and backward grows by the kept bytes only when they are under the cap
++        kept = 4 * E * (2 * w1.shape[1] + 2 * w2.shape[1] + P)
++
++        def held(cap):
++            os.environ['FLASHTP_RADIAL_FALLBACK_BYTES'] = str(cap)
++            t = [a.clone().requires_grad_() for a in (x, y, basis)]
++            torch.cuda.synchronize(); m0 = torch.cuda.memory_allocated()
++            o = torch.ops.flashtp_gen.radial_mlp_tp(key, t[0], t[1], t[2], w1, w2, wl, a1, b1, a2, b2, sc, src, dst, E)
++            torch.cuda.synchronize(); m1 = torch.cuda.memory_allocated()
++            g = torch.autograd.grad(o, t, gout)
++            return m1 - m0, [o.detach()] + list(g)
++        big, rb = held(10 ** 15)
++        small, rs = held(kept - 1)
++        exact, _ = held(kept)
++        check('fallback cap: kept bytes held when under the cap', abs((big - small) - kept) / kept, 0.05)
++        check('fallback cap: a cap of exactly the kept bytes keeps them', abs((exact - small) - kept) / kept, 0.05)
++        for k, (u, v) in enumerate(zip(rb, rs)):
++            check(f'fallback cap: same results kept or recomputed [{k}]', rel(u, v), 1e-6)
+     finally:
++        os.environ.pop('FLASHTP_RADIAL_FALLBACK_BYTES', None)
+         if old is None:
+             os.environ.pop('FLASHTP_RADIAL_FALLBACK', None)
+         else:
+-- 
+2.54.0 (Apple Git-157)
+

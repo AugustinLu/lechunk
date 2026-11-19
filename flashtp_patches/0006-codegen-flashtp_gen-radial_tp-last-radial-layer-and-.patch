@@ -1,0 +1,115 @@
+From 4426af66f6367a8d0fe25a26323bfe70eea6274f Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Sun, 15 Nov 2026 19:01:27 +0900
+Subject: [PATCH 06/15] codegen: flashtp_gen::radial_tp, last radial layer and
+ tensor product over chunks of edges
+
+w = scale * h @ wl is computed per chunk of edges in the forward pass and recomputed in the backward pass, so
+memory holds the radial hidden features (edges x 64) instead of the per-edge weights (edges x 960 for the last
+SevenNet-PM-S layer). First derivatives only (inference); the weight-matrix gradient is computed only when
+autograd asks for it.
+
+Checked on GH200: gradients against tp(scale * h @ wl) within 1e-6 for chunks of 1,000 to all edges; PM-S in
+LAMMPS (8 GPUs, study patch that swaps SevenNet's convolutions at deploy time): trajectories equal to the
+unchunked kernels, 0.57 against 0.52 s per step at 49,152 atoms per GPU (stock FlashTP 0.87), GPU memory 26 against
+70 GB, and 210,912 atoms per GPU run (stock FlashTP: out of memory at 69,984).
+---
+ flashTP_e3nn/codegen.py | 69 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 69 insertions(+)
+
+diff --git a/flashTP_e3nn/codegen.py b/flashTP_e3nn/codegen.py
+index d318844..d7d5f12 100644
+--- a/flashTP_e3nn/codegen.py
++++ b/flashTP_e3nn/codegen.py
+@@ -315,6 +315,9 @@ Reg reg_;
+ #   flashtp_gen::fwd / bwd / bwdbwd(str key, ...)  raw ops (no autograd), as the Python benchmarks call them
+ #   flashtp_gen::tp(str key, in1, in2, w, src, dst) differentiable twice (C++ autograd: forward -> backward ->
+ #                                                   double backward), so a scripted model (LAMMPS) and training share it
++#   flashtp_gen::radial_tp(str key, in1, in2, h, wl, scale, src, dst, chunk)  w = scale * h @ wl computed per chunk of
++#                                                   edges and recomputed in the backward pass: memory O(edges x hidden)
++#                                                   instead of O(edges x weights); first derivatives only (inference)
+ _REGISTRY_CPP = r"""
+ #include <torch/script.h>
+ #include <torch/autograd.h>
+@@ -417,12 +420,78 @@ class Tp : public torch::autograd::Function<Tp> {
+ Tensor op_tp(std::string key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) {
+   return Tp::apply(key, in1.contiguous(), in2.contiguous(), w.contiguous(), src, dst);
+ }
++// Last radial layer and tensor product over chunks of edges: the per-edge weights w = scale * h @ wl exist only for
++// one chunk at a time (forward), and are recomputed chunk by chunk in the backward pass, so memory holds h (edges x
++// hidden) instead of w (edges x weights). First derivatives only (inference: energy, forces, stress).
++class RadialTp : public torch::autograd::Function<RadialTp> {
++ public:
++  static Tensor forward(AutogradContext* ctx, std::string key, Tensor in1, Tensor in2, Tensor h, Tensor wl,
++                        double scale, Tensor src, Tensor dst, int64_t chunk) {
++    CHK(in1); CHK(in2); CHK(h); CHK(wl); CHK(src); CHK(dst);
++    TORCH_CHECK(chunk > 0, "radial_tp: chunk must be positive");
++    const Entry e = get(key);
++    const at::cuda::OptionalCUDAGuard g(in1.device());
++    auto st = at::cuda::getCurrentCUDAStream();
++    auto out = torch::zeros({in1.size(0), e.dout}, in1.options());
++    const int64_t E = in2.size(0), d2 = in2.size(1);
++    auto wls = wl.detach().mul(scale);                     // scale folded into the (hidden x weights) matrix once
++    for (int64_t s = 0; s < E; s += chunk) {
++      const int64_t n = std::min(chunk, E - s);
++      auto wc = at::mm(h.narrow(0, s, n), wls);
++      e.f(in1.data_ptr<float>(), in2.data_ptr<float>() + s * d2, wc.data_ptr<float>(), src.data_ptr<int>() + s,
++          dst.data_ptr<int>() + s, out.data_ptr<float>(), (int)n, st);
++    }
++    ctx->saved_data["key"] = key; ctx->saved_data["scale"] = scale; ctx->saved_data["chunk"] = chunk;
++
++    ctx->save_for_backward({in1, in2, h, wl, src, dst});
++    return out;
++  }
++  static tensor_list backward(AutogradContext* ctx, tensor_list g) {
++    auto s_ = ctx->get_saved_variables();
++    Tensor in1 = s_[0], in2 = s_[1], h = s_[2], wl = s_[3], src = s_[4], dst = s_[5];
++    const std::string key = ctx->saved_data["key"].toStringRef();
++    const double scale = ctx->saved_data["scale"].toDouble();
++    const int64_t chunk = ctx->saved_data["chunk"].toInt();
++    // forces and stress need d/dh only; the weight-matrix gradient (an extra edges x hidden x weights product) is
++    // computed only when autograd asks for it (training)
++    const bool wgrad = ctx->needs_input_grad(3);
++    const Entry e = get(key);
++    const at::cuda::OptionalCUDAGuard gd(in1.device());
++    auto st = at::cuda::getCurrentCUDAStream();
++    Tensor gout = g[0].contiguous();
++    auto dIn1 = torch::zeros_like(in1); auto dIn2 = torch::zeros_like(in2); auto dh = torch::empty_like(h);
++    Tensor dWl = wgrad ? torch::zeros_like(wl) : Tensor();
++    const int64_t E = in2.size(0), d2 = in2.size(1);
++    auto wls = wl.mul(scale);
++    auto wlsT = wls.t().contiguous();
++    for (int64_t s = 0; s < E; s += chunk) {
++      const int64_t n = std::min(chunk, E - s);
++      auto hc = h.narrow(0, s, n);
++      auto wc = at::mm(hc, wls);
++      auto dwc = torch::empty_like(wc);
++      e.b(in1.data_ptr<float>(), in2.data_ptr<float>() + s * d2, wc.data_ptr<float>(), gout.data_ptr<float>(),
++          src.data_ptr<int>() + s, dst.data_ptr<int>() + s, dIn1.data_ptr<float>(), dIn2.data_ptr<float>() + s * d2,
++          dwc.data_ptr<float>(), (int)n, st);
++      auto dhc = dh.narrow(0, s, n);
++      at::mm_out(dhc, dwc, wlsT);
++      if (wgrad) dWl.addmm_(hc.t(), dwc, 1.0, scale);
++    }
++    return {Tensor(), dIn1, dIn2, dh, dWl, Tensor(), Tensor(), Tensor(), Tensor()};
++  }
++};
++Tensor op_radial_tp(std::string key, Tensor in1, Tensor in2, Tensor h, Tensor wl, double scale, Tensor src,
++                    Tensor dst, int64_t chunk) {
++  return RadialTp::apply(key, in1.contiguous(), in2.contiguous(), h.contiguous(), wl.contiguous(), scale, src, dst,
++                         chunk);
++}
+ TORCH_LIBRARY(flashtp_gen, m) {
+   m.def("fwd(str key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) -> Tensor", &op_fwd);
+   m.def("bwd(str key, Tensor in1, Tensor in2, Tensor w, Tensor gout, Tensor src, Tensor dst) -> Tensor[]", &op_bwd);
+   m.def("bwdbwd(str key, Tensor dFa, Tensor dFb, Tensor dFw, Tensor gout, Tensor in1, Tensor in2, Tensor w, "
+         "Tensor src, Tensor dst) -> Tensor[]", &op_bwdbwd);
+   m.def("tp(str key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) -> Tensor", &op_tp);
++  m.def("radial_tp(str key, Tensor in1, Tensor in2, Tensor h, Tensor wl, float scale, Tensor src, Tensor dst, "
++        "int chunk) -> Tensor", &op_radial_tp);
+ }
+ """
+ 
+-- 
+2.54.0 (Apple Git-157)
+

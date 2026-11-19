@@ -1,0 +1,39 @@
+# Head-to-head MD: tetragonal ZrO2 (12-atom cell x n^3), NPT 300 K / 1 bar, 10 warm-up + ${steps} timed steps.
+# Same as kojyuro_try/md/in.md except the pair style, chosen by -var style:
+#   e3gnn   SevenNet (e3nn / FlashTP / prototype), SevenNet's own LAMMPS build, model = deployed .pt
+#   mliap   ML-IAP unified (MACE, NequIP, SevenNet-cueq), Kokkos, model = *.pt prepared for ML-IAP
+#   allegro pair_allegro (AOTInductor .nequip.pt2), Kokkos
+#   nequip  pair_nequip (AOTInductor .nequip.pt2), no Kokkos
+# field yes = Ez 0.05 V/A (SevenNet PM only). The timed run is the last "Loop time" line.
+variable       H getenv H2H
+variable       n index 4
+variable       steps index 100
+variable       style index mliap
+variable       field index no
+units          metal
+atom_style     atomic
+atom_modify    map yes
+variable       nwt string on
+if "${style} == nequip" then "variable nwt string off"   # pair_nequip requires newton pair off
+newton         ${nwt}
+boundary       p p p
+read_data      ${H}/md/tZrO2_12atom.lammps
+replicate      ${n} ${n} ${n}
+mass           1 91.224
+mass           2 15.999
+if "${style} == e3gnn && ${field} == yes" then "pair_style e3gnn" "pair_coeff * * ${model} efield 0.0 0.0 0.05 Zr O"
+if "${style} == e3gnn && ${field} == no"  then "pair_style e3gnn" "pair_coeff * * ${model} Zr O"
+if "${style} == mliap"   then "pair_style mliap unified ${model} 0" "pair_coeff * * Zr O"
+if "${style} == allegro" then "pair_style allegro" "pair_coeff * * ${model} Zr O"
+if "${style} == nequip"  then "pair_style nequip"  "pair_coeff * * ${model} Zr O"
+neighbor       2.0 bin
+neigh_modify   every 1 delay 0 check yes
+timestep       0.001
+velocity       all create 300.0 12345 mom yes rot yes
+thermo         10
+thermo_style   custom step temp pe press vol
+thermo_modify  flush yes
+fix            bath all npt temp 300.0 300.0 0.1 iso 1.0 1.0 1.0
+run            10
+reset_timestep 0
+run            ${steps}

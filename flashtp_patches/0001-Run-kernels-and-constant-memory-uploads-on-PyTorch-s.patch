@@ -1,0 +1,1143 @@
+From 4a99921e084385329a6c081c0813d82f838403c3 Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Sat, 14 Nov 2026 01:23:45 +0900
+Subject: [PATCH 01/15] Run kernels and constant-memory uploads on PyTorch's
+ current stream and device
+
+All 18 launch sites used <<<grid, block, smem>>> (legacy default stream) and the
+per-instance tables were copied into __constant__ memory with cudaMemcpyToSymbol
+(also the legacy default stream). Whenever PyTorch's current stream is not the
+default one (CUDA-graph capture, torch.compile(mode="reduce-overhead"),
+torch.cuda.stream(s)) results were silently wrong: kernels not captured (replay
+returns zeros), every captured layer reading the last layer's tables, or kernels
+racing the caller's stream.
+
+- launch on at::cuda::getCurrentCUDAStream()
+- cudaMemcpyToSymbolAsync(..., cudaMemcpyDefault, current stream): the tables are
+  CUDA tensors owned by the module, so these are device-to-device copies a graph
+  can record
+- OptionalCUDAGuard on in1's device, so kernels and tables go to the inputs' GPU
+  whatever the current device is
+
+tests/test_streams.py checks eager, side stream, one and two layers in a CUDA
+graph, torch.compile(mode="reduce-overhead") and (2 GPUs) another device.
+---
+ .../bwd_bwd_sptp_linear_v2_shared_exp.cu      |  26 ++-
+ ...wd_bwd_sptp_linear_v2_shared_exp_double.cu |  26 ++-
+ .../bwd_sptp_linear_shared_exp.cu             |  26 ++-
+ .../bwd_sptp_linear_shared_exp_double.cu      |  26 ++-
+ .../fwd_sptp_linear_v2_shared_exp.cu          |  24 ++-
+ .../fwd_sptp_linear_v2_shared_exp_double.cu   |  24 ++-
+ .../bwd_bwd_sptp_linear_v2_shared_exp.cu      |  24 ++-
+ ...wd_bwd_sptp_linear_v2_shared_exp_double.cu |  24 ++-
+ .../bwd_sptp_linear_shared_exp.cu             |  24 ++-
+ .../bwd_sptp_linear_shared_exp_double.cu      |  24 ++-
+ .../fwd_sptp_linear_v2_shared_exp.cu          |  24 ++-
+ .../fwd_sptp_linear_v2_shared_exp_double.cu   |  24 ++-
+ .../bwd_bwd_sptp_linear_v2_shared_exp.cu      |  26 ++-
+ ...wd_bwd_sptp_linear_v2_shared_exp_double.cu |  26 ++-
+ .../bwd_sptp_linear_shared_exp.cu             |  26 ++-
+ .../bwd_sptp_linear_shared_exp_double.cu      |  26 ++-
+ .../fwd_sptp_linear_v2_shared_exp.cu          |  24 ++-
+ .../fwd_sptp_linear_v2_shared_exp_double.cu   |  24 ++-
+ tests/test_streams.py                         | 191 ++++++++++++++++++
+ 19 files changed, 451 insertions(+), 188 deletions(-)
+ create mode 100644 tests/test_streams.py
+
+diff --git a/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp.cu
+index cdf0715..2292d09 100644
+--- a/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -314,18 +316,20 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*7+perwarp_in2_size) + in2_size*2);
+ 
+@@ -338,7 +342,7 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp(
+         bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         mem_dF_din1.data<float>(),
+         mem_dF_din2.data<float>(),
+         mem_dF_dW.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
+index 2812963..2e1e1ef 100644
+--- a/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -314,18 +316,20 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp_double(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*7+perwarp_in2_size) + in2_size*2);
+ 
+@@ -338,7 +342,7 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp_double(
+         bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         mem_dF_din1.data<double>(),
+         mem_dF_din2.data<double>(),
+         mem_dF_dW.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp.cu
+index 6de01fc..c689f85 100644
+--- a/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -258,18 +260,20 @@ void bwd_sptp_linear_cuda_v1_shared_exp(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*5 + perwarp_in2_size) + in2_size);
+ 
+@@ -282,7 +286,7 @@ void bwd_sptp_linear_cuda_v1_shared_exp(
+         bwd_sptp_lienar_kernel_v1_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_sptp_lienar_kernel_v1_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    bwd_sptp_lienar_kernel_v1_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<float>(),
+         in2.data<float>(),
+         weight.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp_double.cu
+index b469bd7..04c6eb5 100644
+--- a/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -258,18 +260,20 @@ void bwd_sptp_linear_cuda_v1_shared_exp_double(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*5 + perwarp_in2_size) + in2_size);
+ 
+@@ -282,7 +286,7 @@ void bwd_sptp_linear_cuda_v1_shared_exp_double(
+         bwd_sptp_lienar_kernel_v1_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_sptp_lienar_kernel_v1_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    bwd_sptp_lienar_kernel_v1_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<double>(),
+         in2.data<double>(),
+         weight.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp.cu
+index 70ae3ec..9eecffe 100644
+--- a/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -185,18 +187,20 @@ void fwd_sptp_linear_cuda_v2_shared_exp(
+     if (in2_size%2 ==0) perwarp_in2_size = in2_size+1;
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*3) + perwarp_in2_size) + at::numel(t_fiber_array); // + at::numel(t_unique_cg_val)*sizeof(float);
+ 
+@@ -209,7 +213,7 @@ void fwd_sptp_linear_cuda_v2_shared_exp(
+         fwd_sptp_lienar_kernel_v2_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    fwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    fwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<float>(),
+         in2.data<float>(),
+         weight.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp_double.cu
+index d33cef4..322e45c 100644
+--- a/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt/fwd_sptp_linear_v2_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -185,18 +187,20 @@ void fwd_sptp_linear_cuda_v2_shared_exp_double(
+     if (in2_size%2 ==0) perwarp_in2_size = in2_size+1;
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_short>(), at::numel(t_path_array1)*sizeof(u_short) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*3) + perwarp_in2_size) + at::numel(t_fiber_array); // + at::numel(t_unique_cg_val)*sizeof(double);
+ 
+@@ -209,7 +213,7 @@ void fwd_sptp_linear_cuda_v2_shared_exp_double(
+         fwd_sptp_lienar_kernel_v2_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    fwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    fwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<double>(),
+         in2.data<double>(),
+         weight.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp.cu
+index 104c4ad..4dbe577 100644
+--- a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -350,19 +352,21 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+     // cudaMemcpyToSymbol(cg_idx_array, t_cg_idx_array.data<u_short>(), at::numel(t_cg_idx_array)*sizeof(u_short)); // u_short, MAX_U_FIBER_CNT 
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*7+perwarp_in2_size) + in2_size*2) + sizeof(u_char) * max_fiber_size * 4 + sizeof(u_short) * max_fiber_size;
+ 
+@@ -375,7 +379,7 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp(
+         bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         mem_dF_din1.data<float>(),
+         mem_dF_din2.data<float>(),
+         mem_dF_dW.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
+index 8987725..6b72f65 100644
+--- a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -350,19 +352,21 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp_double(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+     // cudaMemcpyToSymbol(cg_idx_array, t_cg_idx_array.data<u_short>(), at::numel(t_cg_idx_array)*sizeof(u_short)); // u_short, MAX_U_FIBER_CNT 
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*7+perwarp_in2_size) + in2_size*2) + sizeof(u_char) * max_fiber_size * 4 + sizeof(u_short) * max_fiber_size;
+ 
+@@ -375,7 +379,7 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp_double(
+         bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         mem_dF_din1.data<double>(),
+         mem_dF_din2.data<double>(),
+         mem_dF_dW.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp.cu
+index dd7f72a..5f72867 100644
+--- a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -277,19 +279,21 @@ void bwd_sptp_linear_cuda_v1_shared_exp(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+     // cudaMemcpyToSymbol(cg_idx_array, t_cg_idx_array.data<u_short>(), at::numel(t_cg_idx_array)*sizeof(u_short)); // u_short, MAX_U_FIBER_CNT 
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*5 + perwarp_in2_size) + in2_size) + sizeof(u_char) * max_fiber_size * 4 + sizeof(u_short) * max_fiber_size;
+ 
+@@ -302,7 +306,7 @@ void bwd_sptp_linear_cuda_v1_shared_exp(
+         bwd_sptp_lienar_kernel_v1_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_sptp_lienar_kernel_v1_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    bwd_sptp_lienar_kernel_v1_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<float>(),
+         in2.data<float>(),
+         weight.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp_double.cu
+index 9dd5a73..2863bc0 100644
+--- a/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt_extcg/bwd_sptp_linear_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -293,19 +295,21 @@ void bwd_sptp_linear_cuda_v1_shared_exp_double(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+     // cudaMemcpyToSymbol(cg_idx_array, t_cg_idx_array.data<u_short>(), at::numel(t_cg_idx_array)*sizeof(u_short)); // u_short, MAX_U_FIBER_CNT 
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*5 + perwarp_in2_size) + in2_size) + sizeof(u_char) * max_fiber_size * 4 + sizeof(u_short) * max_fiber_size;;
+ 
+@@ -318,7 +322,7 @@ void bwd_sptp_linear_cuda_v1_shared_exp_double(
+         bwd_sptp_lienar_kernel_v1_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_sptp_lienar_kernel_v1_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    bwd_sptp_lienar_kernel_v1_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<double>(),
+         in2.data<double>(),
+         weight.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp.cu
+index 71377fa..6e1ee14 100644
+--- a/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -202,20 +204,22 @@ void fwd_sptp_linear_cuda_v2_shared_exp(
+     if (in2_size%2 ==0) perwarp_in2_size = in2_size+1;
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+     // cudaMemcpyToSymbol(cg_idx_array, t_cg_idx_array.data<u_short>(), at::numel(t_cg_idx_array)*sizeof(u_short)); // u_short, MAX_U_FIBER_CNT 
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*3) + perwarp_in2_size) + sizeof(u_char) * max_fiber_size * 4 + sizeof(u_short) * max_fiber_size;
+ 
+@@ -228,7 +232,7 @@ void fwd_sptp_linear_cuda_v2_shared_exp(
+         fwd_sptp_lienar_kernel_v2_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    fwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    fwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<float>(),
+         in2.data<float>(),
+         weight.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp_double.cu
+index 6ba3f97..9209c97 100644
+--- a/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt_extcg/fwd_sptp_linear_v2_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -208,19 +210,21 @@ void fwd_sptp_linear_cuda_v2_shared_exp_double(
+     if (in2_size%2 ==0) perwarp_in2_size = in2_size+1;
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+     // cudaMemcpyToSymbol(cg_idx_array, t_cg_idx_array.data<u_short>(), at::numel(t_cg_idx_array)*sizeof(u_short)); // u_short, MAX_U_FIBER_CNT 
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*3) + perwarp_in2_size) + sizeof(u_char) * max_fiber_size * 4 + sizeof(u_short) * max_fiber_size;
+ 
+@@ -233,7 +237,7 @@ void fwd_sptp_linear_cuda_v2_shared_exp_double(
+         fwd_sptp_lienar_kernel_v2_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    fwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    fwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<double>(),
+         in2.data<double>(),
+         weight.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp.cu
+index 3178d9e..fb8921b 100644
+--- a/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -327,18 +329,20 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*7+perwarp_in2_size) + in2_size*2);
+ 
+@@ -351,7 +355,7 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp(
+         bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         mem_dF_din1.data<float>(),
+         mem_dF_din2.data<float>(),
+         mem_dF_dW.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
+index c1e7752..5999393 100644
+--- a/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt_large/bwd_bwd_sptp_linear_v2_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -325,18 +327,20 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp_double(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*7+perwarp_in2_size) + in2_size*2);
+ 
+@@ -349,7 +353,7 @@ void bwd_bwd_sptp_linear_cuda_v2_shared_exp_double(
+         bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    bwd_bwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         mem_dF_din1.data<double>(),
+         mem_dF_din2.data<double>(),
+         mem_dF_dW.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp.cu
+index bc001da..952b9e0 100644
+--- a/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -279,18 +281,20 @@ void bwd_sptp_linear_cuda_v1_shared_exp(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*5 + perwarp_in2_size) + in2_size);
+ 
+@@ -303,7 +307,7 @@ void bwd_sptp_linear_cuda_v1_shared_exp(
+         bwd_sptp_lienar_kernel_v1_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_sptp_lienar_kernel_v1_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    bwd_sptp_lienar_kernel_v1_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<float>(),
+         in2.data<float>(),
+         weight.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp_double.cu
+index 1b732bc..92acdfc 100644
+--- a/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt_large/bwd_sptp_linear_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -274,18 +276,20 @@ void bwd_sptp_linear_cuda_v1_shared_exp_double(
+     dim3 block(WARPSIZE, per_block_batch);
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+-    cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // u_char4), MAX_U_FIBER_CNT 
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*5 + perwarp_in2_size) + in2_size);
+ 
+@@ -298,7 +302,7 @@ void bwd_sptp_linear_cuda_v1_shared_exp_double(
+         bwd_sptp_lienar_kernel_v1_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    bwd_sptp_lienar_kernel_v1_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    bwd_sptp_lienar_kernel_v1_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<double>(),
+         in2.data<double>(),
+         weight.data<double>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp.cu b/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp.cu
+index 41800b1..b5cd7f2 100644
+--- a/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp.cu
++++ b/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -200,18 +202,20 @@ void fwd_sptp_linear_cuda_v2_shared_exp(
+     if (in2_size%2 ==0) perwarp_in2_size = in2_size+1;
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float)); // float, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<float>(), at::numel(t_path_weight)*sizeof(float), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) ); // float , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<float>(), at::numel(t_unique_cg_val)*sizeof(float) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // float , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(float) * per_block_batch * (WARPSIZE * (max_ir_dim*3) + perwarp_in2_size) + at::numel(t_fiber_array); // + at::numel(t_unique_cg_val)*sizeof(float);
+ 
+@@ -224,7 +228,7 @@ void fwd_sptp_linear_cuda_v2_shared_exp(
+         fwd_sptp_lienar_kernel_v2_shared_exp<float>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    fwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes>>>(
++    fwd_sptp_lienar_kernel_v2_shared_exp<float><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<float>(),
+         in2.data<float>(),
+         weight.data<float>(),
+diff --git a/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp_double.cu b/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp_double.cu
+index 9631a74..63c7511 100644
+--- a/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp_double.cu
++++ b/flashTP_e3nn/sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp_double.cu
+@@ -1,3 +1,5 @@
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAGuard.h>
+ #include "sptp_exp_opt.hpp"
+ #include <cmath>
+ 
+@@ -198,18 +200,20 @@ void fwd_sptp_linear_cuda_v2_shared_exp_double(
+     if (in2_size%2 ==0) perwarp_in2_size = in2_size+1;
+ 
+     // setup constant memory 
+-    cudaMemcpyToSymbol(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int)); // int , MAX_IN1_IR_CNT
+-    cudaMemcpyToSymbol(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int)); // int  , MAX_IN1_IR_CNT
++    // launch on in1's device, whatever the current device is
++    const at::cuda::OptionalCUDAGuard device_guard(at::device_of(in1));
++    cudaMemcpyToSymbolAsync(in1_idxing, t_in1_idxing.data<int>(), at::numel(t_in1_idxing)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_ival, t_in1_ival.data<int>(),  at::numel(t_in1_ival)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_IN1_IR_CNT
++    cudaMemcpyToSymbolAsync(in1_related_path_idx, t_in1_related_path_idx.data<int>(), at::numel(t_in1_related_path_idx)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int  , MAX_IN1_IR_CNT
+     
+-    cudaMemcpyToSymbol(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) ); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char)); // uchar4, MAX_NUM_PAT
+-    cudaMemcpyToSymbol(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short)); // ushort2, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double)); // double, MAX_NUM_PATH
+-    cudaMemcpyToSymbol(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int)); // int , MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array1, t_path_array1.data<u_int>(), at::numel(t_path_array1)*sizeof(u_int) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_array2, t_path_array2.data<u_char>(), at::numel(t_path_array2)*sizeof(u_char), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // uchar4, MAX_NUM_PAT
++    cudaMemcpyToSymbolAsync(per_path_fiber_start, t_per_path_fiber_start.data<u_short>(), at::numel(t_per_path_fiber_start)*sizeof(u_short), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // ushort2, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(path_weight, t_path_weight.data<double>(), at::numel(t_path_weight)*sizeof(double), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double, MAX_NUM_PATH
++    cudaMemcpyToSymbolAsync(per_path_weight_pos, t_per_path_weight_pos.data<int>(), at::numel(t_per_path_weight_pos)*sizeof(int), 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // int , MAX_NUM_PATH
+ 
+     // cudaMemcpyToSymbol(fiber_array, t_fiber_array.data<u_char>(), at::numel(t_fiber_array)*sizeof(u_char)); // u_char4), MAX_U_FIBER_CNT 
+-    cudaMemcpyToSymbol(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) ); // double , MAX_U_CG_VAL_CNT
++    cudaMemcpyToSymbolAsync(unique_cg_val, t_unique_cg_val.data<double>(), at::numel(t_unique_cg_val)*sizeof(double) , 0, cudaMemcpyDefault, at::cuda::getCurrentCUDAStream()); // double , MAX_U_CG_VAL_CNT
+ 
+     const int shared_memory_bytes = sizeof(double) * per_block_batch * (WARPSIZE * (max_ir_dim*3) + perwarp_in2_size) + at::numel(t_fiber_array); // + at::numel(t_unique_cg_val)*sizeof(double);
+     
+@@ -223,7 +227,7 @@ void fwd_sptp_linear_cuda_v2_shared_exp_double(
+         fwd_sptp_lienar_kernel_v2_shared_exp<double>,
+         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes));
+ 
+-    fwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes>>>(
++    fwd_sptp_lienar_kernel_v2_shared_exp<double><<<grid, block, shared_memory_bytes, at::cuda::getCurrentCUDAStream()>>>(
+         in1.data<double>(),
+         in2.data<double>(),
+         weight.data<double>(),
+diff --git a/tests/test_streams.py b/tests/test_streams.py
+new file mode 100644
+index 0000000..1a84e6b
+--- /dev/null
++++ b/tests/test_streams.py
+@@ -0,0 +1,191 @@
++"""Standalone reproducer for two stream-safety problems in FlashTP 0.1.x (SNU-ARC/flashTP), without SevenNet.
++
++Problem 1: every FlashTP kernel is launched with <<<grid, block, smem>>>, i.e. on the legacy default stream, not on
++           PyTorch's current stream.
++Problem 2: before each launch, the per-instance path and Clebsch-Gordan tables are copied into __constant__ memory
++           with cudaMemcpyToSymbol (legacy default stream). The __constant__ arrays are shared by every FlashTP
++           instance (every layer), so whichever instance copied last decides what any later launch reads.
++
++Each test runs in its own process (a crash cannot hide the other results) and prints one RESULT line.
++  eager       default stream, no graph: FlashTP vs e3nn (control: should agree to float32 rounding)
++  sidestream  same call under `with torch.cuda.stream(s)`, after a 0.2 s GPU busy-wait queued on s
++  graph1      one layer captured in a CUDA graph, replayed with new inputs (forward and d/dx)
++  graph2      two layers (same shapes, in2 irreps in a different order) captured in one graph, replayed
++  hostblock   does a FlashTP call block the CPU while the GPU is still busy?
++  compile     torch.compile(mode="reduce-overhead"), which uses CUDA graphs internally
++  device      (needs 2 GPUs) module and inputs on cuda:1 while the current device is cuda:0
++usage: python repro_flashtp_streams.py [all|eager|sidestream|graph1|graph2|hostblock|compile]
++FlashTP is imported from PYTHONPATH or the environment, so the same script checks a stock and a patched build.
++"""
++import json, os, random, subprocess, sys, time
++
++TESTS = ['eager', 'sidestream', 'graph1', 'graph2', 'hostblock', 'compile', 'device']
++N_NODE, K_NEIGH = 256, 32          # 8,192 edges, grouped by destination as in FlashTP's own example
++SLEEP_CYCLES = 500_000_000         # torch.cuda._sleep: about 0.2 s on a 2-3 GHz GPU
++
++
++def emit(test, **kw):
++    print('RESULT ' + json.dumps(dict(test=test, **kw)), flush=True)
++
++
++def setup(dev='cuda'):
++    import torch, e3nn.o3 as o3, flashTP_e3nn
++    torch.manual_seed(0); random.seed(0)
++
++    def layer(in2):
++        irr1, irr2 = o3.Irreps('32x0e+32x1o'), o3.Irreps(in2)
++        out, ins = [], []
++        for i1, (m1, ir1) in enumerate(irr1):
++            for i2, (_, ir2) in enumerate(irr2):
++                for ir in ir1 * ir2:
++                    if ir.l <= 2:
++                        out.append((m1, ir)); ins.append((i1, i2, len(out) - 1, 'uvu', True))
++        irro = o3.Irreps(out)
++        ref = o3.TensorProduct(irr1, irr2, irro, ins, shared_weights=False, internal_weights=False).to(dev)
++        ftp = flashTP_e3nn.uvu_TP(irr1, irr2, irro, ins, device=dev, dtype=torch.float32)
++        return dict(ref=ref, ftp=ftp, d1=irr1.dim, d2=irr2.dim, do=irro.dim, nw=ref.weight_numel)
++
++    A, B = layer('1x0e+1x1o+1x2e'), layer('1x2e+1x1o+1x0e')
++    src, dst = [], []
++    for i in range(N_NODE):
++        for _ in range(K_NEIGH):
++            j = i
++            while j == i:
++                j = random.randint(0, N_NODE - 1)
++            src.append(j); dst.append(i)
++    src = torch.tensor(src, dtype=torch.int32, device=dev)
++    dst = torch.tensor(dst, dtype=torch.int32, device=dev)
++    return torch, flashTP_e3nn, A, B, src, dst
++
++
++def make_inputs(torch, L, n_edge, seed, dev='cuda'):
++    g = torch.Generator(device=dev).manual_seed(seed)
++    return (torch.randn(N_NODE, L['d1'], generator=g, device=dev),
++            torch.randn(n_edge, L['d2'], generator=g, device=dev),
++            torch.randn(n_edge, L['nw'], generator=g, device=dev))
++
++
++def reference(torch, L, x, sh, w, src, dst):
++    y = L['ref'](x[src.long()], sh, w)
++    return torch.zeros(N_NODE, L['do'], device=x.device).index_add_(0, dst.long(), y)
++
++
++def rel(a, b):
++    return float((a - b).abs().max() / b.abs().max())
++
++
++def run(test):
++    if test == 'device':
++        import torch
++        if torch.cuda.device_count() < 2:
++            return emit(test, skipped='needs 2 GPUs')
++        torch.cuda.set_device(0)
++        torch_, ftp_mod, A, B, src, dst = setup('cuda:1')
++        x, s_, w = make_inputs(torch, A, src.numel(), 2, 'cuda:1')
++        out = A['ftp'](x, s_, w, src, dst); torch.cuda.synchronize(1)
++        return emit(test, gpu=torch.cuda.get_device_name(1), current_device=torch.cuda.current_device(),
++                    relerr=rel(out, reference(torch, A, x, s_, w, src, dst)))
++    torch, ftp_mod, A, B, src, dst = setup()
++    E = src.numel()
++    env = dict(torch=torch.__version__, cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(),
++               flashTP=os.path.dirname(ftp_mod.__file__))
++    fA = lambda x, sh, w: A['ftp'](x, sh, w, src, dst)
++    fB = lambda x, sh, w: B['ftp'](x, sh, w, src, dst)
++    x1, s1, w1 = make_inputs(torch, A, E, 1)
++    x2, s2, w2 = make_inputs(torch, A, E, 2)
++    refA1, refA2 = reference(torch, A, x1, s1, w1, src, dst), reference(torch, A, x2, s2, w2, src, dst)
++    refB2 = reference(torch, B, x2, s2, w2, src, dst)
++    for _ in range(3):                              # warm-up (also loads the kernels)
++        fA(x1, s1, w1); fB(x1, s1, w1)
++    torch.cuda.synchronize()
++
++    if test == 'eager':
++        xg = x2.clone().requires_grad_()
++        c = torch.randn(N_NODE, A['do'], device='cuda')
++        gx = torch.autograd.grad((fA(xg, s2, w2) * c).sum(), xg)[0]
++        xr = x2.clone().requires_grad_()
++        gx_ref = torch.autograd.grad((reference(torch, A, xr, s2, w2, src, dst) * c).sum(), xr)[0]
++        emit(test, **env, relerr_A=rel(fA(x2, s2, w2), refA2), relerr_B=rel(fB(x2, s2, w2), refB2),
++             relerr_dA_dx=rel(gx, gx_ref), layers_differ=rel(refA2, refB2))
++
++    elif test == 'sidestream':
++        xs = torch.zeros_like(x2); torch.cuda.synchronize()
++        s = torch.cuda.Stream()
++        with torch.cuda.stream(s):
++            torch.cuda._sleep(SLEEP_CYCLES)         # the caller's stream is busy for ~0.2 s ...
++            xs.copy_(x2)                            # ... then writes the input ...
++            out = fA(xs, s2, w2)                    # ... then calls FlashTP on the same stream
++        torch.cuda.synchronize()
++        emit(test, **env, relerr=rel(out, refA2), max_abs_out=float(out.abs().max()),
++             max_abs_ref=float(refA2.abs().max()))
++
++    elif test in ('graph1', 'graph2'):
++        xs, ss, ws = x1.clone(), s1.clone(), w1.clone()
++        c = torch.randn(N_NODE, A['do'], device='cuda')
++        xs_g = xs.clone().requires_grad_() if test == 'graph1' else None
++
++        def step():
++            if test == 'graph1':
++                o = fA(xs_g, ss, ws)
++                return o.detach(), torch.autograd.grad((o * c).sum(), xs_g)[0]
++            return fA(xs, ss, ws), fB(xs, ss, ws)
++
++        side = torch.cuda.Stream(); side.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(side):               # warm-up on a side stream, as the PyTorch docs prescribe
++            for _ in range(3):
++                step()
++        torch.cuda.current_stream().wait_stream(side)
++        g = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(g):
++            o1, o2 = step()
++        xs.copy_(x2); ss.copy_(s2); ws.copy_(w2)    # new inputs, then replay
++        if xs_g is not None:
++            with torch.no_grad():
++                xs_g.copy_(x2)
++        g.replay(); torch.cuda.synchronize()
++        if test == 'graph1':
++            xr = x2.clone().requires_grad_()
++            gx_ref = torch.autograd.grad((reference(torch, A, xr, s2, w2, src, dst) * c).sum(), xr)[0]
++            emit(test, **env, relerr_out=rel(o1, refA2), relerr_dout_dx=rel(o2, gx_ref),
++                 max_abs_out=float(o1.abs().max()), relerr_vs_capture_inputs=rel(o1, refA1))
++        else:
++            emit(test, **env, relerr_layerA=rel(o1, refA2), relerr_layerB=rel(o2, refB2))
++
++    elif test == 'hostblock':
++        t = time.perf_counter(); torch.cuda._sleep(SLEEP_CYCLES); torch.cuda.synchronize()
++        sleep_ms = 1e3 * (time.perf_counter() - t)
++        res = {}
++        for name, f in (('flashtp', lambda: fA(x2, s2, w2)), ('e3nn', lambda: reference(torch, A, x2, s2, w2, src, dst))):
++            torch.cuda.synchronize(); torch.cuda._sleep(SLEEP_CYCLES)
++            t = time.perf_counter(); f(); res[name + '_call_ms_while_gpu_busy'] = 1e3 * (time.perf_counter() - t)
++            torch.cuda.synchronize()
++        emit(test, **env, gpu_busy_ms=sleep_ms, **res)
++
++    elif test == 'compile':
++        f = torch.compile(lambda x, sh, w: A['ftp'](x, sh, w, src, dst), mode='reduce-overhead')
++        for _ in range(3):
++            f(x1, s1, w1)
++        o = f(x2, s2, w2).clone(); torch.cuda.synchronize()
++        emit(test, **env, relerr=rel(o, refA2), max_abs_out=float(o.abs().max()))
++
++
++def main():
++    test = sys.argv[1] if len(sys.argv) > 1 else 'all'
++    if test != 'all':
++        return run(test)
++    for t in TESTS:
++        try:
++            p = subprocess.run([sys.executable, os.path.abspath(__file__), t], capture_output=True, text=True,
++                               timeout=900)
++            lines = [l for l in p.stdout.splitlines() if l.startswith('RESULT ')]
++            if lines:
++                print(lines[-1], flush=True)
++            else:
++                err = [l for l in p.stderr.splitlines() if l.strip()]
++                emit(t, failed=True, returncode=p.returncode, last_error=' | '.join(err[-3:])[-600:])
++        except subprocess.TimeoutExpired:
++            emit(t, failed=True, last_error='timeout 900 s')
++
++
++if __name__ == '__main__':
++    main()
+-- 
+2.54.0 (Apple Git-157)
+
