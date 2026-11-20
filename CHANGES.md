@@ -315,6 +315,10 @@ No SevenNet file is changed. `lechunk/` holds the scripts that convert SevenNet'
 - `radial_chunk_train.py`: only SevenNet's pointwise activations accepted; autocast refused. `lechunk_train.py`: negative `LECHUNK_EDGES` refused; also hooks `sevenn.model_build`; fails if the model was never built through the hook.
 - `radial_chunk_check.py`: checkpoint files accepted; tolerances and an exit status; every repeat compared. `radial_chunk_train_check.py`: an out-of-memory run no longer passes; `radial_chunk_train_tests.py`: tests of the new refusals.
 
+### 0.0.4 (20 Nov)
+
+- `examples/04_lammps_ladder.sh`: without `GPU=`, it keeps the GPU the scheduler assigned (`CUDA_VISIBLE_DEVICES`) instead of forcing GPU 0, which could pick another job's card on a multi-GPU node; nvidia-smi samples the same card.
+
 ### 0.0.3 (20 Nov)
 
 - `examples/04_lammps_ladder.sh` works with Intel MPI and MPICH as well as Open MPI: it detects the MPI of `mpirun` and passes Open MPI's `-x`/`--bind-to` options only to Open MPI (Intel MPI rejected them, exit 255, on a machine whose login shell loads Intel oneAPI).

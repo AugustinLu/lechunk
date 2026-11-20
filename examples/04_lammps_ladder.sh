@@ -4,15 +4,21 @@
 # out of GPU memory, then the size between the last success and that one. Peak memory of that GPU from nvidia-smi
 # every 0.5 s. Any other failure (missing model, preload check, LAMMPS error, incomplete log) stops the script with
 # exit status 1: it is not a capacity limit.
-# usage: GPU=0 bash examples/04_lammps_ladder.sh NAME [ARMS]     e.g. 7net-0 "stock gen lechunk"
+# usage: [GPU=i] bash examples/04_lammps_ladder.sh NAME [ARMS]   (GPU unset: the GPU Slurm assigned, else GPU 0)     e.g. 7net-0 "stock gen lechunk"
 # NAME as printed by 03_deploy.sh; run from the folder that holds models/. Check that no other job uses the GPU.
 # Writes runs/<NAME>_<date>/: one LAMMPS log per run and summary.tsv. Works with Open MPI, Intel MPI and MPICH.
 set -u
 : "${LECHUNK_HOME:?source examples/env.sh first}" "${LMP:?set LMP in examples/env.sh}"
-N=${1:?usage: 04_lammps_ladder.sh NAME [ARMS]}; ARMS=${2:-stock gen lechunk}; NMAX=${NMAX:-60}; GPU=${GPU:-0}
+N=${1:?usage: 04_lammps_ladder.sh NAME [ARMS]}; ARMS=${2:-stock gen lechunk}; NMAX=${NMAX:-60}
 OUT=$PWD/runs/${N}_$(date +%Y%m%d_%H%M%S); mkdir -p "$OUT"
-nvidia-smi -i "$GPU" --query-gpu=name,driver_version,memory.total --format=csv | tee "$OUT/gpu.txt" || exit 1
-export H2H=$LECHUNK_HOME/examples CUDA_VISIBLE_DEVICES=$GPU
+# which GPU: GPU=i if given; otherwise keep CUDA_VISIBLE_DEVICES (set by Slurm for its allocation); otherwise GPU 0.
+# nvidia-smi samples the same card (index 0 if the scheduler hides the others from nvidia-smi).
+if [ -n "${GPU:-}" ]; then export CUDA_VISIBLE_DEVICES=$GPU
+elif [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then export CUDA_VISIBLE_DEVICES=0; fi
+SMI_GPU=${CUDA_VISIBLE_DEVICES%%,*}
+nvidia-smi -i "$SMI_GPU" -L > /dev/null 2>&1 || SMI_GPU=0
+nvidia-smi -i "$SMI_GPU" --query-gpu=name,driver_version,memory.total --format=csv | tee "$OUT/gpu.txt" || exit 1
+export H2H=$LECHUNK_HOME/examples
 printf 'arm\tn\tatoms\tloop_s\tus_per_atom_step\tpeak_MiB\tstatus\n' > "$OUT/summary.tsv"
 # one MPI rank: Open MPI passes variables with -x; Intel MPI and MPICH pass the whole environment by themselves. Use the
 # mpirun of the MPI that LAMMPS was built with (ldd $LMP | grep libmpi).
@@ -32,7 +38,7 @@ one() {   # one ARM N; prints the status: ok, OOM (or exits on any other failure
     [ -f "$m.manifest.json" ] || die "missing $m.manifest.json (deploy again)"
     gp=$(python "$LECHUNK_HOME/lechunk/deploy_chunked.py" --preload "$m.manifest.json" "$m") || die "preload check failed for $m"
   fi
-  nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 > "$OUT/${arm}_n$n.mem" & SMI_PID=$!
+  nvidia-smi -i "$SMI_GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 > "$OUT/${arm}_n$n.mem" & SMI_PID=$!
   trap 'kill $SMI_PID 2>/dev/null' EXIT       # this function runs in a subshell: stop the sampler however it ends
   GEN_PRELOAD=$gp "${MPIRUN[@]}" "$LECHUNK_HOME/examples/lmp_preload.sh" -in "$H2H/md/in.h2h" \
     -var style e3gnn -var model "$m" -var n $n -var steps 20 -log "$log" < /dev/null > "$scr" 2>&1

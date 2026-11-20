@@ -1,4 +1,4 @@
-# LeChunk 0.0.3
+# LeChunk 0.0.4
 
 Using chunks to reduce memory footprint in MLIPs. Preview, 20 Nov 2026 (0.0.1: 19 Nov).
 
@@ -7,7 +7,7 @@ tensor product of each convolution one chunk of edges at a time, and recomputes 
 pass (forces, stress) instead of keeping per-edge weights and activations for the whole system. It is built on
 FlashTP, with per-layer generated CUDA kernels, and plugs into an unmodified SevenNet.
 
-This is a **preview for testing** (version 0.0.3): not released publicly. Please check with the author before passing
+This is a **preview for testing** (version 0.0.4): not released publicly. Please check with the author before passing
 it on.
 
 ## Do I need SevenNet's source code?
@@ -38,7 +38,7 @@ have not been tested; `lechunk/radial_chunk_patch.py` refuses a model it does no
 | `payload/` | the 12-atom tetragonal ZrO2 cell used by the checks |
 | `examples/` | step-by-step scripts: tests, a model-level check, deployments, a LAMMPS size ladder, a result comparison |
 | `LICENSE` | MIT licence of the LeChunk scripts (FlashTP keeps its own, `flashtp/LICENSE`) |
-| `VERSION` | 0.0.3 |
+| `VERSION` | 0.0.4 |
 | `MANIFEST.txt` | sha256 of every file, and the commits they come from |
 
 ## Quick start (one NVIDIA GPU)
