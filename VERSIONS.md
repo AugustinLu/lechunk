@@ -21,6 +21,8 @@ What ran with which code:
   whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
   `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
   at `45db706`.
+- **0.0.3** (20 Nov) changes only `examples/04_lammps_ladder.sh` (it now works with Intel MPI and MPICH as well as
+  Open MPI) and INSTALL.md; tested with stand-in MPI tools, not yet on a machine with Intel MPI.
 - **0.0.2** (20 Nov) changes only `examples/` and the docs (CHANGES.md); the FlashTP head and `lechunk/` are those of
   0.0.1, tested below. 0.0.1 was also installed from scratch by hand on two lab machines: a TITAN V (12 GB; PyTorch
   2.6.0+cu124, CUDA 12.6), where SevenNet-0 ran 12,000 atoms with stock FlashTP and at least 127,776 with LeChunk (20

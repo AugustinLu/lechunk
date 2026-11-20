@@ -6,7 +6,7 @@
 # exit status 1: it is not a capacity limit.
 # usage: GPU=0 bash examples/04_lammps_ladder.sh NAME [ARMS]     e.g. 7net-0 "stock gen lechunk"
 # NAME as printed by 03_deploy.sh; run from the folder that holds models/. Check that no other job uses the GPU.
-# Writes runs/<NAME>_<date>/: one LAMMPS log per run and summary.tsv. Uses Open MPI's mpirun options (-x, --bind-to).
+# Writes runs/<NAME>_<date>/: one LAMMPS log per run and summary.tsv. Works with Open MPI, Intel MPI and MPICH.
 set -u
 : "${LECHUNK_HOME:?source examples/env.sh first}" "${LMP:?set LMP in examples/env.sh}"
 N=${1:?usage: 04_lammps_ladder.sh NAME [ARMS]}; ARMS=${2:-stock gen lechunk}; NMAX=${NMAX:-60}; GPU=${GPU:-0}
@@ -14,6 +14,15 @@ OUT=$PWD/runs/${N}_$(date +%Y%m%d_%H%M%S); mkdir -p "$OUT"
 nvidia-smi -i "$GPU" --query-gpu=name,driver_version,memory.total --format=csv | tee "$OUT/gpu.txt" || exit 1
 export H2H=$LECHUNK_HOME/examples CUDA_VISIBLE_DEVICES=$GPU
 printf 'arm\tn\tatoms\tloop_s\tus_per_atom_step\tpeak_MiB\tstatus\n' > "$OUT/summary.tsv"
+# one MPI rank: Open MPI passes variables with -x; Intel MPI and MPICH pass the whole environment by themselves. Use the
+# mpirun of the MPI that LAMMPS was built with (ldd $LMP | grep libmpi).
+if mpirun --version 2>&1 | grep -qi "open mpi"; then
+  MPIRUN=(mpirun -np 1 --bind-to none -x GEN_PRELOAD -x LMP -x PATH -x LD_LIBRARY_PATH -x CUDA_VISIBLE_DEVICES
+          -x PYTORCH_CUDA_ALLOC_CONF -x OMP_NUM_THREADS -x H2H -x LECHUNK_PRELOAD_EXTRA)
+else
+  MPIRUN=(mpirun -np 1)
+fi
+export GEN_PRELOAD LMP H2H LECHUNK_PRELOAD_EXTRA=${LECHUNK_PRELOAD_EXTRA:-} OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 die() { echo "ERROR: $*" | tee -a "$OUT/errors.txt" >&2; exit 1; }
 one() {   # one ARM N; prints the status: ok, OOM (or exits on any other failure)
   local arm=$1 n=$2 m=$PWD/models/${N}_$1.pt log=$OUT/${1}_n$2.log scr=$OUT/${1}_n$2.screen
@@ -25,8 +34,7 @@ one() {   # one ARM N; prints the status: ok, OOM (or exits on any other failure
   fi
   nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 > "$OUT/${arm}_n$n.mem" & SMI_PID=$!
   trap 'kill $SMI_PID 2>/dev/null' EXIT       # this function runs in a subshell: stop the sampler however it ends
-  GEN_PRELOAD=$gp mpirun -np 1 --bind-to none -x GEN_PRELOAD -x LMP -x PATH -x LD_LIBRARY_PATH -x CUDA_VISIBLE_DEVICES \
-    -x PYTORCH_CUDA_ALLOC_CONF -x OMP_NUM_THREADS -x H2H -x LECHUNK_PRELOAD_EXTRA "$LECHUNK_HOME/examples/lmp_preload.sh" -in "$H2H/md/in.h2h" \
+  GEN_PRELOAD=$gp "${MPIRUN[@]}" "$LECHUNK_HOME/examples/lmp_preload.sh" -in "$H2H/md/in.h2h" \
     -var style e3gnn -var model "$m" -var n $n -var steps 20 -log "$log" < /dev/null > "$scr" 2>&1
   local rc=$?; kill $SMI_PID 2>/dev/null; wait $SMI_PID 2>/dev/null
   local peak=$(sort -n "$OUT/${arm}_n$n.mem" | tail -1) atoms=$((12*n*n*n)) st t=- us=-
