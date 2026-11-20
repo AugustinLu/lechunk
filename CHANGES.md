@@ -315,6 +315,12 @@ No SevenNet file is changed. `lechunk/` holds the scripts that convert SevenNet'
 - `radial_chunk_train.py`: only SevenNet's pointwise activations accepted; autocast refused. `lechunk_train.py`: negative `LECHUNK_EDGES` refused; also hooks `sevenn.model_build`; fails if the model was never built through the hook.
 - `radial_chunk_check.py`: checkpoint files accepted; tolerances and an exit status; every repeat compared. `radial_chunk_train_check.py`: an out-of-memory run no longer passes; `radial_chunk_train_tests.py`: tests of the new refusals.
 
+### 0.0.2 (20 Nov): from the first installs on lab machines
+
+- `examples/lmp_preload.sh` lifts the stack limit (`ulimit -s unlimited`) before starting LAMMPS: SevenNet's pair style up to SevenNet-Polar `a22a125` keeps per-edge arrays on the stack and segfaulted from 2,592 SevenNet-0 atoms with an 8 MB limit.
+- `examples/04_lammps_ladder.sh`: the memory sampler's cleanup no longer prints `smi: unbound variable`.
+- INSTALL.md: two more troubleshooting entries (the segfault; `flashtp_large_core...so` not found by LAMMPS).
+
 ### Second round (19 Nov, late evening)
 
 - `radial_chunk_check.py` fails if no convolution was converted. `deploy_chunked.py --preload MANIFEST MODEL` also checks that MODEL is one of the manifest's models; `--emb-once` without `--parallel` is refused before anything is touched. `lechunk_train.py --help` exits normally. The autocast test calls one converted convolution directly.

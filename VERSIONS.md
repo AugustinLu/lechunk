@@ -21,7 +21,12 @@ What ran with which code:
   whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
   `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
   at `45db706`.
-- **This package** (FlashTP head `8482629`): the FlashTP head and the `lechunk/` scripts include fixes made after the
+- **0.0.2** (20 Nov) changes only `examples/` and the docs (CHANGES.md); the FlashTP head and `lechunk/` are those of
+  0.0.1, tested below. 0.0.1 was also installed from scratch by hand on two lab machines: a TITAN V (12 GB; PyTorch
+  2.6.0+cu124, CUDA 12.6), where SevenNet-0 ran 12,000 atoms with stock FlashTP and at least 127,776 with LeChunk (20
+  steps, one run per size); and an RTX PRO 5000, where the LAMMPS built from SevenNet-Polar `a22a125` crashed from
+  2,592 atoms until the stack limit was lifted (the fix of 0.0.2).
+- **0.0.1** (FlashTP head `8482629`): the FlashTP head and the `lechunk/` scripts include fixes made after the
   audits of the package (two rounds, CHANGES.md). The zip was tested as sent on one RTX PRO 5000 Blackwell (torch 2.11+cu130,
   SevenNet 0.12.2.dev0, CUDA 13.0; FlashTP built from `flashtp/` with pip, `examples/01`-`05` run as written):
   - `01`: all tests passed (`test_codegen.py` 0 failures, including the new guards; `test_streams.py` 0 failed with

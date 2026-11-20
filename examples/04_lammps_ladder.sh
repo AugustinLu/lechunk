@@ -23,12 +23,12 @@ one() {   # one ARM N; prints the status: ok, OOM (or exits on any other failure
     [ -f "$m.manifest.json" ] || die "missing $m.manifest.json (deploy again)"
     gp=$(python "$LECHUNK_HOME/lechunk/deploy_chunked.py" --preload "$m.manifest.json" "$m") || die "preload check failed for $m"
   fi
-  nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 > "$OUT/${arm}_n$n.mem" & local smi=$!
-  trap 'kill $smi 2>/dev/null' EXIT       # this function runs in a subshell: stop the sampler however it ends
+  nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 > "$OUT/${arm}_n$n.mem" & SMI_PID=$!
+  trap 'kill $SMI_PID 2>/dev/null' EXIT       # this function runs in a subshell: stop the sampler however it ends
   GEN_PRELOAD=$gp mpirun -np 1 --bind-to none -x GEN_PRELOAD -x LMP -x PATH -x LD_LIBRARY_PATH -x CUDA_VISIBLE_DEVICES \
     -x PYTORCH_CUDA_ALLOC_CONF -x OMP_NUM_THREADS -x H2H -x LECHUNK_PRELOAD_EXTRA "$LECHUNK_HOME/examples/lmp_preload.sh" -in "$H2H/md/in.h2h" \
     -var style e3gnn -var model "$m" -var n $n -var steps 20 -log "$log" < /dev/null > "$scr" 2>&1
-  local rc=$?; kill $smi 2>/dev/null; wait $smi 2>/dev/null
+  local rc=$?; kill $SMI_PID 2>/dev/null; wait $SMI_PID 2>/dev/null
   local peak=$(sort -n "$OUT/${arm}_n$n.mem" | tail -1) atoms=$((12*n*n*n)) st t=- us=-
   # ok: exit 0 and both runs complete (10 warm-up steps, then 20 timed steps) with this number of atoms;
   # OOM: a CUDA out-of-memory message from PyTorch or CUDA (a host-memory failure is an error, not a capacity limit)

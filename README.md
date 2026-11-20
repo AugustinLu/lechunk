@@ -1,13 +1,13 @@
-# LeChunk 0.0.1
+# LeChunk 0.0.2
 
-Using chunks to reduce memory footprint in MLIPs. First version (preview), 19 Nov 2026.
+Using chunks to reduce memory footprint in MLIPs. Preview, 20 Nov 2026 (0.0.1: 19 Nov).
 
 LeChunk lets an equivariant SevenNet model run much larger systems on one GPU. It computes the radial network and the
 tensor product of each convolution one chunk of edges at a time, and recomputes them chunk by chunk in the backward
 pass (forces, stress) instead of keeping per-edge weights and activations for the whole system. It is built on
 FlashTP, with per-layer generated CUDA kernels, and plugs into an unmodified SevenNet.
 
-This is a **preview for testing** (version 0.0.1): not released publicly. Please check with the author before passing
+This is a **preview for testing** (version 0.0.2): not released publicly. Please check with the author before passing
 it on.
 
 ## Do I need SevenNet's source code?
@@ -38,7 +38,7 @@ have not been tested; `lechunk/radial_chunk_patch.py` refuses a model it does no
 | `payload/` | the 12-atom tetragonal ZrO2 cell used by the checks |
 | `examples/` | step-by-step scripts: tests, a model-level check, deployments, a LAMMPS size ladder, a result comparison |
 | `LICENSE` | MIT licence of the LeChunk scripts (FlashTP keeps its own, `flashtp/LICENSE`) |
-| `VERSION` | 0.0.1 |
+| `VERSION` | 0.0.2 |
 | `MANIFEST.txt` | sha256 of every file, and the commits they come from |
 
 ## Quick start (one NVIDIA GPU)
