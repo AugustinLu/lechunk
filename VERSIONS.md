@@ -10,10 +10,11 @@
 | RTX PRO 5000 Blackwell 48 GB (sm_120) | 2.11.0+cu130 | 13.0 | – | 0.12.2.dev0 (a SevenNet fork) | SevenNet-Polar's LAMMPS sources, same patch |
 | RTX 4090 24 GB (sm_89) | 2.5.1+cu121 | 12.4 | 0.6.0 | SevenNet-Polar `a22a125` | stable 2 Aug 2023 update 3, same patch |
 | TITAN V 12 GB (sm_70) | 2.6.0+cu124 | – | 0.5.5 | SevenNet-Polar `a22a125` | same |
+| RTX PRO 5000 Blackwell 48 GB, upstream SevenNet (0.0.5 and 0.0.6) | 2.11.0+cu128 | 12.8 (conda) | – | upstream 0.13.0 from PyPI | stable 2 Aug 2023 update 3, patched from 0.13.0 |
 
 What ran with which code:
 
-- **Earlier branch commits** (`4426af6` to `6188335`): every row above, including all MD and multi-GPU results below.
+- **Earlier branch commits** (`4426af6` to `6188335`): every row above but the last, including all MD and multi-GPU results below.
   The later commits change only `codegen.py` (the one-chunk fallback and its cap, then the audit fixes of this
   package) and its tests.
 - **`e07067e`** (the head before this package's audit fixes): on the RTX PRO 6000, the SevenNet-omni size ladder
@@ -21,6 +22,23 @@ What ran with which code:
   whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
   `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
   at `45db706`.
+- **0.0.6** (22 Nov; FlashTP head `92fc9ae`) applies the fixes of the audit of 0.0.5 (CHANGES.md). The kernels and the
+  operators are those of 0.0.5 (`codegen.py` is byte-identical), so the capacities and speeds of 0.0.5 stand.
+  The zip was tested as sent on an RTX PRO 5000 (PyTorch 2.11.0+cu128, e3nn 0.6.0, Open MPI; 62 test steps,
+  none failed) and on two RTX 2080 Ti (PyTorch 2.8.0+cu129, e3nn 0.5.7, Open MPI):
+  - `01`: 311 checks, 0 failures, on both; the two-GPU device test ran on the 2080 Ti. `02`: SevenNet-0, SevenNet-l3i5,
+    SevenNet-MF-0 (PBE), SevenNet-omni (mpa), and a sheared cell with four species (`--cell`). The training checks in
+    float64 and float32, with and without a modal, and with e3nn 0.5.7;
+  - `03`-`05` with SevenNet-0 and SevenNet-omni, also in a folder with spaces; `env.sh` in bash and zsh; each finding of
+    the audit of 0.0.5 that could be reproduced is now refused or handled; TERM to the ladder leaves no process;
+    capacity of SevenNet-0 as with 0.0.5 (768,000 atoms on the RTX PRO 5000);
+  - upstream SevenNet 0.13.0 from PyPI, with LAMMPS patched from it: `02` (also multi-modal), `03`-`05` at four sizes,
+    the training tests and check, and the parallel LAMMPS example on one rank;
+  - two GPUs: the parallel LAMMPS example of USAGE.md as written, and distributed training from graphs built first
+    (SevenNet-0, 48 structures of 96 atoms, two epochs): with the generated kernels, FlashTP's kernels and e3nn, the
+    final parameters of chunked and unchunked training agree within 1.2e-6 relative (two identical chunked runs:
+    6.5e-7).
+  0.0.6 has not run on an A100, a TITAN V or a Grace Hopper, or with an MPI other than Open MPI.
 - **0.0.5** (22 Nov; FlashTP head `e221696`) fixes the open items of the audits of 20 Nov and the 0.0.4 ladder's memory
   sampler (CHANGES.md). The zip was tested on one TITAN V (PyTorch 2.6.0+cu124, CUDA 12.6, SevenNet-Polar `a22a125`,
   FlashTP built from `flashtp/` with pip):
@@ -46,9 +64,10 @@ What ran with which code:
   | A100 PCIe 80 GB | 96,000 | 1,245,876 | 13.0x |
 
   - 0.0.5 against 0.0.4, from 6,144 atoms (three alternated runs each): 1.09-1.18x faster with SevenNet-0, 1.07-1.10x
-    with SevenNet-l3i5, 1.04-1.06x with SevenNet-omni (two GPUs: RTX 4090, RTX PRO 5000). The power-capped A100 needed
+    with SevenNet-l3i5 (1.05x on the A100), 1.04-1.06x with SevenNet-omni (two GPUs: RTX 4090, RTX PRO 5000). The power-capped A100 needed
     longer runs (five of 100 steps each): 1.09x with SevenNet-0. At 768 atoms the difference is within the scatter.
-  - SevenNet-omni capacity as with 0.0.4: 69,984 atoms on the RTX 4090 (17.0x), 146,004 on the RTX PRO 5000 (16.7x).
+  - SevenNet-omni capacity as with 0.0.4: 69,984 atoms on the RTX 4090 (17.0x, bracket 11.4-20.0), 146,004 on the RTX
+    PRO 5000 (16.7x, bracket 12.2-19.0), against FlashTP's kernels of this folder (with its two fixes).
   - Several GPUs (`pair_style e3gnn/parallel`, SevenNet-0): forces within 4.1e-5 eV/A of serial stock, as for stock's
     own parallel deployment; 0.0.4 and 0.0.5 within 2e-6 of each other. Total capacity, stock to LeChunk: 20,736 to
     127,776 atoms (two RTX 2080 Ti, 6.2x), 49,152 to 393,216 (two RTX 4090, 8.0x), 69,984 to 559,872 (three RTX 4090,
@@ -68,8 +87,9 @@ What ran with which code:
 - **0.0.2** (20 Nov) changes only `examples/` and the docs (CHANGES.md); the FlashTP head and `lechunk/` are those of
   0.0.1, tested below. 0.0.1 was also installed from scratch by hand on two lab machines: a TITAN V (12 GB; PyTorch
   2.6.0+cu124, CUDA 12.6), where SevenNet-0 ran 12,000 atoms with stock FlashTP and at least 127,776 with LeChunk (20
-  steps, one run per size); and an RTX PRO 5000, where the LAMMPS built from SevenNet-Polar `a22a125` crashed from
-  2,592 atoms until the stack limit was lifted (the fix of 0.0.2).
+  steps, one run per size); and an RTX PRO 5000, where the LAMMPS patched from upstream SevenNet 0.13.0 (the
+  environment's; not SevenNet-Polar `a22a125`, as 0.0.2-0.0.5 wrongly said) crashed from 2,592 atoms until the stack
+  limit was lifted (the fix of 0.0.2).
 - **0.0.1** (FlashTP head `8482629`): the FlashTP head and the `lechunk/` scripts include fixes made after the
   audits of the package (two rounds, CHANGES.md). The zip was tested as sent on one RTX PRO 5000 Blackwell (torch 2.11+cu130,
   SevenNet 0.12.2.dev0, CUDA 13.0; FlashTP built from `flashtp/` with pip, `examples/01`-`05` run as written):
@@ -82,8 +102,9 @@ What ran with which code:
     0.02 bar, and LeChunk at 6,187 MiB against 18,277 (generated kernels) and 19,417 (stock) at 20,736 atoms.
   The CPU tests of the training path pass as well.
 
-**Not tested yet**: upstream SevenNet from PyPI (`pip install sevenn`, 0.12.x or 0.13.x), other LAMMPS versions, AMD
-GPUs. These are good first things to try.
+**Not tested yet**: upstream SevenNet other than 0.13.0, and 0.13.0 with models other than SevenNet-0 or on several
+GPUs; MIG instances; MPI other than Open MPI and Intel MPI; other LAMMPS versions; materials other than ZrO2 cells
+(and one sheared cell with Zr, Hf, Y and O); AMD GPUs. These are good first things to try.
 
 ## What was checked
 
@@ -92,9 +113,10 @@ GPUs. These are good first things to try.
   5.4e-7.
 - **Models** (`lechunk/radial_chunk_check.py`): LeChunk against the same model without chunking, forces within
   7.6e-6 eV/Å (SevenNet-PM-S, 96 and 768 atoms), radial-weight gradients within 5.1e-7 relative; in a Python force
-  call on the TITAN V, within 9.2e-6 eV/Å (PM-S) and 2.6e-6 eV/Å (SevenNet-0), with the fallback on and off.
+  call on the TITAN V, within 9.6e-6 eV/Å (PM-S) and 2.6e-6 eV/Å (SevenNet-0), with the fallback on and off.
 - **Training** (`lechunk/radial_chunk_train_check.py`): parameter gradients of an energy + force + stress loss within
-  4.1e-15 relative of the unchunked model (float64, CPU), within 6.6e-7 in float32 on a TITAN V.
+  4.1e-15 relative of the unchunked model for one structure and 7.5e-15 for a batch of three (SevenNet-0, float64,
+  CPU), within 6.6e-7 in float32 on a TITAN V.
 - **MD**: stock FlashTP and LeChunk agree in box, density, temperature, pressure and NVE drift within 1.3 combined
   standard errors (3 seeds each, SevenNet-PM-S, ZrO2, A100); same thermo at equal size in the capacity runs.
 - **Several GPUs** (`pair_style e3gnn/parallel`): LeChunk on up to 256 GH200; weak-scaling efficiency from 8 to 256
@@ -102,6 +124,10 @@ GPUs. These are good first things to try.
   patch (the edge embedding computed once) that is not part of this preview.
 
 ## Largest system on one GPU, SevenNet-omni (`mpa`), ZrO2
+
+As first measured, before 0.0.1 and against an untouched FlashTP 0.1.0; 0.0.5 repeated the first two rows against this
+folder's FlashTP with the same capacities. Brackets of the ratios: 11.4-20.0, 12.2-19.0, 11.1-15.6. The speeds are
+those of the earlier versions.
 
 | GPU | stock FlashTP 0.1.0 | generated kernels | LeChunk | µs per atom-step, stock / LeChunk (at size) |
 |---|---|---|---|---|

@@ -1,0 +1,69 @@
+From 92fc9ae147f052d53a16be0e5a4e58f19aa8a17e Mon Sep 17 00:00:00 2001
+From: Augustin Lu <augustinlu@gmail.com>
+Date: Sun, 22 Nov 2026 22:54:10 +0900
+Subject: [PATCH 17/17] version 0.1.0+lechunk0.0.6 (no kernel change)
+
+The fork reported itself as FlashTP 0.1.0 (setup.py: 0.1.1), so an installed
+environment could not tell it from upstream. Same version string in
+pyproject.toml, setup.py and flashTP_e3nn/__init__.py; tests/test_streams.py:
+usage line with the file's own name.
+---
+ flashTP_e3nn/__init__.py | 2 +-
+ pyproject.toml           | 2 +-
+ setup.py                 | 2 +-
+ tests/test_streams.py    | 2 +-
+ 4 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/flashTP_e3nn/__init__.py b/flashTP_e3nn/__init__.py
+index 9a0b512..971b579 100644
+--- a/flashTP_e3nn/__init__.py
++++ b/flashTP_e3nn/__init__.py
+@@ -1,4 +1,4 @@
+ from .flashTP import uvu_TP
+ from .utils import load_config_e3nn_cueq, fixed_generate_edgepair
+ 
+-__version__ = "0.1.0"
+\ No newline at end of file
++__version__ = "0.1.0+lechunk0.0.6"
+\ No newline at end of file
+diff --git a/pyproject.toml b/pyproject.toml
+index dade67c..33846b4 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,6 +1,6 @@
+ [project]
+ name = "flashTP_e3nn"
+-version = "0.1.0"
++version = "0.1.0+lechunk0.0.6"
+ description = ""
+ readme = "README.md"
+ requires-python = ">=3.10"
+diff --git a/setup.py b/setup.py
+index e950594..31d87b8 100644
+--- a/setup.py
++++ b/setup.py
+@@ -214,7 +214,7 @@ class CustomDevelop(_develop):
+ 
+ setup(
+     name="flashTP_e3nn",
+-    version="0.1.1",
++    version="0.1.0+lechunk0.0.6",
+     python_requires=">=3.10",
+     packages=find_packages(include=["flashTP_e3nn*"], exclude=["example*"]),
+     install_requires=[
+diff --git a/tests/test_streams.py b/tests/test_streams.py
+index d4e2be6..0c24768 100644
+--- a/tests/test_streams.py
++++ b/tests/test_streams.py
+@@ -14,7 +14,7 @@ Each test runs in its own process (a crash cannot hide the other results) and pr
+   hostblock   does a FlashTP call block the CPU while the GPU is still busy?
+   compile     torch.compile(mode="reduce-overhead"), which uses CUDA graphs internally
+   device      (needs 2 GPUs) module and inputs on cuda:1 while the current device is cuda:0
+-usage: python repro_flashtp_streams.py [all|eager|sidestream|graph1|graph2|hostblock|compile]
++usage: python test_streams.py [all [--strict]|eager|sidestream|graph1|graph2|hostblock|compile|device]
+ FlashTP is imported from PYTHONPATH or the environment, so the same script checks a stock and a patched build.
+ """
+ import json
+-- 
+2.54.0 (Apple Git-157)
+

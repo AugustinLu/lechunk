@@ -22,9 +22,12 @@ Parameters stay the module's own (weight_nn's), so the state dict and checkpoint
 Serial models only (no ghost atoms). Python only (not TorchScript): deploy with radial_chunk_patch.py instead.
 Refused at conversion: trainable parameters inside the convolution, a radial network that is not e3nn's
 FullyConnectedNet of plain layers with one of SevenNet's pointwise activations, or has buffers, parallel models,
-chunk <= 0. Autocast (mixed precision) raises. Third derivatives raise. Edge indices go through
+chunk <= 0, hooks or an instance-level forward on the convolution, its radial network or its tensor
+product. Autocast (mixed precision) raises. Third derivatives raise. Edge indices go through
 save_for_backward, so changing them in place between passes raises PyTorch's version error.
 """
+# The convolution forward below is adapted from SevenNet (sevenn/nn/convolution.py), Copyright (c) 2024 Yutack
+# Park, MIT licence: see LICENSE.SevenNet. The rest is LeChunk, MIT licence: see LICENSE.
 from typing import List
 
 import torch
@@ -32,6 +35,8 @@ from torch.func import functional_call
 
 import sevenn._keys as KEY
 from sevenn.nn.convolution import IrrepsConvolution, IrrepsScatterGatterFusedConvolution
+
+from radial_chunk_patch import refuse_hooks
 
 
 def _chunk_out(mod, names, x, filt, basis, params, src, dst):
@@ -182,9 +187,11 @@ class ChunkedTrainConvolution(_ChunkedTrainMixin, IrrepsConvolution):
 
 
 def _check(m):
-    """Refuse what the chunked Functions cannot reproduce: parameters inside the convolution (they would get no
+    """Refuse what the chunked Functions cannot reproduce: hooks and overridden forwards (they would act on chunks,
+    or be lost), parameters inside the convolution (they would get no
     gradient across the Function boundary), buffers or row-coupling layers in the radial network (recomputing a
     chunk must give exactly the rows of the whole), and a parallel model."""
+    refuse_hooks(m, 'radial_chunk_train')
     if any(p.requires_grad for p in m.convolution.parameters()):
         raise ValueError(f'radial_chunk_train: {type(m.convolution).__name__} has trainable parameters of its own')
     if list(m.weight_nn.buffers()):

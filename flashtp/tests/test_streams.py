@@ -14,7 +14,7 @@ Each test runs in its own process (a crash cannot hide the other results) and pr
   hostblock   does a FlashTP call block the CPU while the GPU is still busy?
   compile     torch.compile(mode="reduce-overhead"), which uses CUDA graphs internally
   device      (needs 2 GPUs) module and inputs on cuda:1 while the current device is cuda:0
-usage: python repro_flashtp_streams.py [all|eager|sidestream|graph1|graph2|hostblock|compile]
+usage: python test_streams.py [all [--strict]|eager|sidestream|graph1|graph2|hostblock|compile|device]
 FlashTP is imported from PYTHONPATH or the environment, so the same script checks a stock and a patched build.
 """
 import json

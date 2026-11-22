@@ -1,6 +1,6 @@
 # Changes
 
-## FlashTP: upstream main `d52e414` -> `e221696`
+## FlashTP: upstream main `d52e414` -> `92fc9ae`
 
 `d52e414` is the commit after release 0.1.0 (`0fbbbba`); the two differ only in `setup.py` and `README.md`, so the kernels are those of 0.1.0. The changes in three groups:
 
@@ -11,6 +11,7 @@
 Files changed in all:
 
 ```
+ flashTP_e3nn/__init__.py                                        |   2 +-
  flashTP_e3nn/codegen.py                                         | 919 ++++++++++++++++++++++++++++
  flashTP_e3nn/flashTP.py                                         |  18 +-
  flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp.cu  |  26 +-
@@ -33,9 +34,11 @@ Files changed in all:
  .../sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp.cu         |  24 +-
  .../sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp_double.cu  |  24 +-
  flashTP_e3nn/sptp_exp_opt_large/torch_register.cpp              |   4 +-
+ pyproject.toml                                                  |   2 +-
+ setup.py                                                        |   2 +-
  tests/test_codegen.py                                           | 600 ++++++++++++++++++
  tests/test_streams.py                                           | 210 +++++++
- 24 files changed, 2028 insertions(+), 220 deletions(-)
+ 27 files changed, 2031 insertions(+), 223 deletions(-)
 ```
 
 The same commits as patch files: `flashtp_patches/` (apply with `git am flashtp_patches/*.patch` on a clone at `d52e414`).
@@ -136,7 +139,7 @@ backward 7.2x in total (per layer 4.0-8.5x), outputs within 5.2e-7 relative.
 The generated .cu now holds only the kernels and extern "C" launch functions
 taking raw pointers and a cudaStream_t; the PyTorch wrappers (checks, device
 guard, allocation, current stream) are in the C++ file. nvcc no longer parses the
-PyTorch headers: first build of a layer 25-35 s instead of about 130 s on waltz
+PyTorch headers: first build of a layer 25-35 s instead of about 130 s on a lab machine
 (4 CPUs). Kernels unchanged. Inputs are also checked to be float32/int32.
 
 
@@ -151,7 +154,7 @@ so many layer libraries can be preloaded into one process. GeneratedUvuTP is now
 (forward = one call of flashtp_gen::tp), so uvu_TP(..., use_lammps=True) with backend codegen deploys.
 LAMMPS loads codegen.loaded_libraries(), e.g. with LD_PRELOAD.
 
-Checked on GH200 (miyabi, torch 2.5.1): whole model vs stock FlashTP dF <= 7e-6 eV/A, training-step
+Checked on GH200 (a supercomputer, torch 2.5.1): whole model vs stock FlashTP dF <= 7e-6 eV/A, training-step
 weight gradients 1e-7; deployed PM-S in LAMMPS, 12,000 atoms: forces within 1e-5 eV/A of the stock deploy,
 serial and 2 GPUs; NPT MD at 49k atoms per GPU on 2 GPUs: 50-51 s against 83-84 s per 100 steps.
 
@@ -205,7 +208,7 @@ unchunked kernels, 0.57 against 0.52 s per step at 49,152 atoms per GPU (stock F
   scale, refusals, index check, uncached and split/unsplit code paths;
   test_streams.py --strict
 
-Tested on A100 (wisteria 10332415, 10332525): 0 failures.
+Tested on A100 (job 10332415, 10332525): 0 failures.
 
 
  flashTP_e3nn/codegen.py |  49 ++++++++++++++++++++++----
@@ -223,7 +226,7 @@ First derivatives only (energy, forces, stress).
 
 Test against tp(x, y, FullyConnectedNet(basis)): output and gradients for x, y,
 basis and the three weight matrices within 1.1e-6 relative for chunks of 1 edge
-to all edges; full suite 0 failures (A100, wisteria 10332811).
+to all edges; full suite 0 failures (A100, job 10332811).
 
 
  flashTP_e3nn/codegen.py | 107 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -238,7 +241,7 @@ After the tri audit of 2026-11-16:
   333 and all, empty edge list; chunk = E in test_radial_mlp_tp
 - test_streams.py all --strict: non-finite errors and a child's non-zero exit fail
 
-A100 (wisteria 10333859): test_codegen 0 failures, test_streams --strict 0 failed.
+A100 (job 10333859): test_codegen 0 failures, test_streams --strict 0 failed.
 
 
  tests/test_codegen.py | 71 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
@@ -250,7 +253,7 @@ Parallel LAMMPS (e3gnn/parallel): destinations are always local atoms, so the
 convolution output needs only n_out = nlocal rows instead of local + ghost.
 Backward checks gout has n_out rows; FLASHTP_GEN_CHECK_INDICES=1 checks dst < n_out.
 
-Measured on one A100-40GB (wisteria job 10341484, PM-S whole network, one rank,
+Measured on one A100-40GB (job 10341484, PM-S whole network, one rank,
 187,500 atoms with 80,712 ghosts): no change in peak (37,075 MiB both), step
 time (88.7-89.9 s per 20 steps) or capacity (210,912 runs, 236,196 fails both);
 PM-M capacity also unchanged (49,152). Forces agree with stock within 7.9e-6 eV/A.
@@ -321,6 +324,19 @@ test_codegen.py: test_audit_20261120 (13 checks fail before this commit).
  flashTP_e3nn/flashTP.py |  6 ++++--
  tests/test_codegen.py   | 71 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
  3 files changed, 88 insertions(+), 16 deletions(-)
+### 92fc9ae version 0.1.0+lechunk0.0.6 (no kernel change)
+
+The fork reported itself as FlashTP 0.1.0 (setup.py: 0.1.1), so an installed
+environment could not tell it from upstream. Same version string in
+pyproject.toml, setup.py and flashTP_e3nn/__init__.py; tests/test_streams.py:
+usage line with the file's own name.
+
+
+ flashTP_e3nn/__init__.py | 2 +-
+ pyproject.toml           | 2 +-
+ setup.py                 | 2 +-
+ tests/test_streams.py    | 2 +-
+ 4 files changed, 4 insertions(+), 4 deletions(-)
 
 ## SevenNet
 
@@ -332,6 +348,21 @@ No SevenNet file is changed. `lechunk/` holds the scripts that convert SevenNet'
 - `radial_chunk_patch.py`: every convolution checked before any is changed; the radial network must be e3nn's `FullyConnectedNet` ending in a plain linear layer (also without `--whole-mlp`); chunk sizes and budgets must be positive; with no edges the node features stay in the autograd graph.
 - `radial_chunk_train.py`: only SevenNet's pointwise activations accepted; autocast refused. `lechunk_train.py`: negative `LECHUNK_EDGES` refused; also hooks `sevenn.model_build`; fails if the model was never built through the hook.
 - `radial_chunk_check.py`: checkpoint files accepted; tolerances and an exit status; every repeat compared. `radial_chunk_train_check.py`: an out-of-memory run no longer passes; `radial_chunk_train_tests.py`: tests of the new refusals.
+
+### 0.0.6 (22 Nov): the findings of the audit of 0.0.5
+
+No kernel and no operator changes: `codegen.py` is byte-identical to 0.0.5.
+
+- **Correction**: 0.0.2-0.0.5 said that SevenNet-Polar `a22a125` keeps per-edge arrays on the stack. It does not; upstream SevenNet 0.13.0 does (segfault at 2,592 and 12,000 atoms with an 8 MB stack).
+- **Wrong species, now refused**: SevenNet's deploy writes LAMMPS's species list in the order of the `type_map` keys. `deploy_chunked.py` and `examples/03_deploy.sh` refuse a checkpoint where that is not the index order (`deploy_chunked.py --check-checkpoint CHECKPOINT` for use before `sevenn get_model`).
+- **Checkpoint overwritten, now refused**: an output that is the checkpoint itself or a link to it.
+- **False passes, now failures**: `05_compare.py --check` with a failed, missing or never-compared arm; the model check without a comparison over several chunks, or with a NaN behind another value; the training check with no converted convolution, or with energy, forces, stress or loss out of tolerance. `01_unit_tests.sh` says when the two-GPU test was skipped.
+- `deploy_chunked.py`: builds in a staging folder, so a failed deploy leaves the previous model and manifest; manifests record the final paths; `--preload` follows links and refuses an empty library list; folders with a space, colon or comma are refused, also the default cache.
+- `radial_chunk_patch.py`, `radial_chunk_train.py`: convolutions with hooks or overridden forwards are refused; a second inference conversion with other settings is refused.
+- Both checks take `--modal` (`02_model_check.sh MODEL MODAL`); the model check also `--cell`.
+- `examples/env.sh` works in zsh and stops if it does not find the package. `03_deploy.sh`: `LECHUNK_NAME`, and a lock while publishing. `04_lammps_ladder.sh`: works in folders with spaces; TERM stops LAMMPS and the sampler; NMAX below 4 refused; MIG UUIDs accepted (not tested); missing memory samples reported; a hint after exit 134. `lmp_preload.sh` keeps an existing `LD_PRELOAD`.
+- USAGE.md: a complete parallel LAMMPS example, and distributed training (`-d`) from graphs built first. From raw structures SevenNet's ranks race on the graph cache (6 of 30 two-GPU starts failed, without LeChunk), and its Logger hides errors of ranks other than 0, so that the run hangs.
+- FlashTP reports itself as `0.1.0+lechunk0.0.6`. SevenNet's MIT notice is included (`LICENSE.SevenNet`). The folder is named after the version.
 
 ### 0.0.5 (22 Nov): the open items of the audits of 20 Nov
 
@@ -355,7 +386,7 @@ No SevenNet file is changed. `lechunk/` holds the scripts that convert SevenNet'
 
 ### 0.0.2 (20 Nov): from the first installs on lab machines
 
-- `examples/lmp_preload.sh` lifts the stack limit (`ulimit -s unlimited`) before starting LAMMPS: SevenNet's pair style up to SevenNet-Polar `a22a125` keeps per-edge arrays on the stack and segfaulted from 2,592 SevenNet-0 atoms with an 8 MB limit.
+- `examples/lmp_preload.sh` lifts the stack limit (`ulimit -s unlimited`) before starting LAMMPS: SevenNet's pair style in upstream SevenNet 0.13.0 keeps per-edge arrays on the stack and segfaulted from 2,592 SevenNet-0 atoms with an 8 MB limit (0.0.2-0.0.5 named the wrong version here).
 - `examples/04_lammps_ladder.sh`: the memory sampler's cleanup no longer prints `smi: unbound variable`.
 - INSTALL.md: two more troubleshooting entries (the segfault; `flashtp_large_core...so` not found by LAMMPS).
 

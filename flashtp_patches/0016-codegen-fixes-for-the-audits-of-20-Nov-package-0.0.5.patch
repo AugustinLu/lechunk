@@ -1,7 +1,7 @@
 From e2216962a1c02351270eb9f5d004e82d41a2e49b Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sun, 22 Nov 2026 10:27:01 +0900
-Subject: [PATCH 16/16] codegen: fixes for the audits of 20 Nov (package 0.0.5)
+Subject: [PATCH 16/17] codegen: fixes for the audits of 20 Nov (package 0.0.5)
 
 - the four differentiable ops (tp, radial_tp, radial_mlp_tp, radial_mlp_tp_out)
   accept non-contiguous int32 edge indices;

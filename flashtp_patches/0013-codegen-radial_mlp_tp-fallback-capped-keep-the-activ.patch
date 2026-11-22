@@ -1,7 +1,7 @@
 From e07067ef0822cceb5136be442a1a262dc9fef075 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Wed, 18 Nov 2026 19:59:03 +0900
-Subject: [PATCH 13/16] codegen: radial_mlp_tp fallback capped: keep the
+Subject: [PATCH 13/17] codegen: radial_mlp_tp fallback capped: keep the
  activations only if they are under 5% of the GPU's total memory
  (FLASHTP_RADIAL_FALLBACK_FRACTION, or FLASHTP_RADIAL_FALLBACK_BYTES); test of
  the cap

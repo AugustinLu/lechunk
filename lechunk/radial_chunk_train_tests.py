@@ -4,7 +4,8 @@
   3. convert refuses chunk <= 0, a radial network that is not e3nn's FullyConnectedNet, and one whose activation is
      not one of SevenNet's pointwise activations (here a row-coupling one);
   4. autocast (mixed precision) raises;
-  5. converting again with another chunk size raises; with the same one it changes nothing.
+  5. converting again with another chunk size raises; with the same one it changes nothing;
+  6. a hook or an instance-level forward on the radial network is refused.
 usage: python radial_chunk_train_tests.py   (needs SevenNet on PYTHONPATH; exit status 1 on failure)"""
 import os
 import sys
@@ -114,5 +115,22 @@ except ValueError:
 again = rct.convert(model, 100) == 0
 print(f'5. same chunk size: nothing converted again -> {"ok" if again else "FAILED"}'); ok &= again
 rct.revert(model)
+
+# 6. hooks and overridden forwards
+net = next(m for m in model.modules() if type(m).__name__ == 'IrrepsConvolution').weight_nn
+for what in ('forward hook', 'forward override'):
+    if what == 'forward hook':
+        h = net.register_forward_hook(lambda mod, inp, out: out - out.mean(0))
+    else:
+        net.forward = net.forward
+    try:
+        rct.convert(model, 100); print(f'6. {what}: accepted -> FAILED'); ok = False
+        rct.revert(model)
+    except ValueError:
+        print(f'6. {what}: refused -> ok')
+    if what == 'forward hook':
+        h.remove()
+    else:
+        del net.forward
 print('TESTS', 'passed' if ok else 'FAILED')
 sys.exit(0 if ok else 1)

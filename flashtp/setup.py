@@ -214,7 +214,7 @@ class CustomDevelop(_develop):
 
 setup(
     name="flashTP_e3nn",
-    version="0.1.1",
+    version="0.1.0+lechunk0.0.6",
     python_requires=">=3.10",
     packages=find_packages(include=["flashTP_e3nn*"], exclude=["example*"]),
     install_requires=[

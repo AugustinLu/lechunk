@@ -1,7 +1,7 @@
 From 887ddd746f72e64bb88c276fca612a213811c6a5 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Thu, 19 Nov 2026 23:07:17 +0900
-Subject: [PATCH 14/16] codegen: fixes after the audits of the preview package
+Subject: [PATCH 14/17] codegen: fixes after the audits of the preview package
 
 - the shared op library is built under a name that carries the toolchain fingerprint (PyTorch, CUDA, GPU arch,
   CPU architecture, C++ ABI), like the layer libraries, so environments sharing one TORCH_EXTENSIONS_DIR cannot load

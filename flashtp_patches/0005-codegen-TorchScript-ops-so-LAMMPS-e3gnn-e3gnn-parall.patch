@@ -1,7 +1,7 @@
 From 0d292449e7f915dc116f74266d5e07a656009343 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sun, 15 Nov 2026 17:40:19 +0900
-Subject: [PATCH 05/16] codegen: TorchScript ops, so LAMMPS (e3gnn,
+Subject: [PATCH 05/17] codegen: TorchScript ops, so LAMMPS (e3gnn,
  e3gnn/parallel) can use the generated kernels
 
 One shared library (flashtp_gen_registry) defines the ops flashtp_gen::fwd/bwd/bwdbwd (raw) and

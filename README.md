@@ -1,4 +1,4 @@
-# LeChunk 0.0.5
+# LeChunk 0.0.6
 
 Using chunks to reduce memory footprint in MLIPs. Preview, 22 Nov 2026 (0.0.1: 19 Nov).
 
@@ -7,7 +7,7 @@ tensor product of each convolution one chunk of edges at a time, and recomputes 
 pass (forces, stress) instead of keeping per-edge weights and activations for the whole system. It is built on
 FlashTP, with per-layer generated CUDA kernels, and plugs into an unmodified SevenNet.
 
-This is a **preview for testing** (version 0.0.5): not released publicly. Please check with the author before passing
+This is a **preview for testing** (version 0.0.6): not released publicly. Please check with the author before passing
 it on.
 
 ## Do I need SevenNet's source code?
@@ -32,13 +32,14 @@ have not been tested; `lechunk/radial_chunk_patch.py` refuses a model it does no
 | [USAGE.md](USAGE.md) | deploying models (stock, generated kernels, LeChunk), running LAMMPS, chunk settings, training |
 | [VERSIONS.md](VERSIONS.md) | the software and GPUs this was tested on, and what was checked |
 | [CHANGES.md](CHANGES.md) | every change against upstream FlashTP, commit by commit, and the LeChunk scripts |
-| `flashtp/` | FlashTP: upstream main `d52e414` plus 16 commits (branch head `e221696`). Install it with pip |
-| `flashtp_patches/` | the same 16 commits as patch files (`git am`-able on upstream `d52e414`) |
+| `flashtp/` | FlashTP: upstream main `d52e414` plus 17 commits (branch head `92fc9ae`). Install it with pip |
+| `flashtp_patches/` | the same 17 commits as patch files (`git am`-able on upstream `d52e414`) |
 | `lechunk/` | the SevenNet-side scripts: convert, deploy, train, and checks |
 | `payload/` | the 12-atom tetragonal ZrO2 cell used by the checks |
 | `examples/` | step-by-step scripts: tests, a model-level check, deployments, a LAMMPS size ladder, a result comparison |
 | `LICENSE` | MIT licence of the LeChunk scripts (FlashTP keeps its own, `flashtp/LICENSE`) |
-| `VERSION` | 0.0.5 |
+| `LICENSE.SevenNet` | SevenNet's MIT notice: two LeChunk scripts adapt its convolution's forward |
+| `VERSION` | 0.0.6 |
 | `MANIFEST.txt` | sha256 of every file, and the commits they come from |
 
 ## Quick start (one NVIDIA GPU)
@@ -48,7 +49,8 @@ The steps in short; [INSTALL.md](INSTALL.md) has every command, in order, from t
 1. An environment with PyTorch (CUDA), e3nn, ASE, ninja, SevenNet, and a CUDA toolkit (`nvcc`) matching PyTorch's
    CUDA ([INSTALL.md](INSTALL.md) §1).
 2. This FlashTP, built for your GPU ([INSTALL.md](INSTALL.md) §2):
-   `(cd flashtp && pip install -r requirements.txt && CUDA_ARCH_LIST=89 pip install . --no-build-isolation)`
+   `(cd flashtp && pip install -r requirements.txt && CUDA_ARCH_LIST="$(echo "$TORCH_CUDA_ARCH_LIST" | tr -d .)" pip install . --no-build-isolation)`
+   with `TORCH_CUDA_ARCH_LIST` set for your GPU (e.g. 8.9 for an RTX 4090; [INSTALL.md](INSTALL.md) §1).
 3. Edit `examples/env.sh` (GPU architecture, LAMMPS path), `source examples/env.sh`, then check:
    `bash examples/01_unit_tests.sh` (operators against e3nn; ends with ALL TESTS PASSED) and
    `bash examples/02_model_check.sh` (SevenNet-0 with LeChunk against the same model unchunked; ends with CHECK passed).
@@ -58,21 +60,26 @@ The steps in short; [INSTALL.md](INSTALL.md) has every command, in order, from t
 
 ## What to expect
 
-Measured with SevenNet-omni (`mpa` head), tetragonal ZrO2, NPT, 20 MD steps per size, one run per size:
+Measured with SevenNet-omni (`mpa` head), tetragonal ZrO2, NPT, 20 MD steps per size, one run per size. The ladder of
+sizes is coarse, so each ratio has a bracket: the true one lies between it (the size that failed is counted on the
+other side).
 
-| GPU | largest system, stock FlashTP 0.1.0 | largest system, LeChunk | ratio |
-|---|---|---|---|
-| RTX 4090 (24 GB) | 4,116 atoms | 69,984 atoms | 17.0× |
-| RTX PRO 5000 Blackwell (48 GB) | 8,748 | 146,004 | 16.7× |
-| RTX PRO 6000 Blackwell Max-Q (96 GB) | 20,736 | 292,668 | 14.1× |
+| GPU | stock: FlashTP's kernels from | largest system, stock | largest system, LeChunk | ratio (bracket) | LeChunk version |
+|---|---|---|---|---|---|
+| RTX 4090 (24 GB) | this folder (with its two fixes) | 4,116 atoms | 69,984 atoms | 17.0× (11.4-20.0) | 0.0.5 |
+| RTX PRO 5000 Blackwell (48 GB) | this folder (with its two fixes) | 8,748 | 146,004 | 16.7× (12.2-19.0) | 0.0.5 |
+| RTX PRO 6000 Blackwell Max-Q (96 GB) | an untouched FlashTP 0.1.0 | 20,736 | 292,668 | 14.1× (11.1-15.6) | before 0.0.1 |
 
-On the 96 GB card at 20,736 atoms LeChunk took 40.0 µs per atom and step, against 78.3 for stock FlashTP and 35.7 for
-the generated kernels without chunking. Energies, temperatures, pressures and volumes agree between the three at
+0.0.6 changes no kernel and no operator of 0.0.5. The speeds below come from an earlier version (`e07067e`, before
+0.0.1). On the 96 GB card at 20,736 atoms LeChunk took 40.0 µs per atom and step, against 78.3 for stock FlashTP and
+35.7 for the generated kernels without chunking. Energies, temperatures, pressures and volumes agree between the three at
 every size where all three ran (float32 rounding). Other models and GPUs: [VERSIONS.md](VERSIONS.md).
 
 ## Credits and licences
 
 - **FlashTP** (ARC_SNU, MIT licence, `flashtp/LICENSE`): the tensor-product kernels and their layout. This folder's
   FlashTP is a modified copy; the changes are listed in [CHANGES.md](CHANGES.md).
-- **SevenNet** (MDIL-SNU, MIT licence) and **e3nn**: the models, deployment and training that LeChunk plugs into.
+- **SevenNet** (MDIL-SNU, MIT licence, Copyright (c) 2024 Yutack Park, `LICENSE.SevenNet`) and **e3nn**: the models,
+  deployment and training that LeChunk plugs into. `radial_chunk_patch.py` and `radial_chunk_train.py` adapt the
+  forward of SevenNet's convolution.
 - **LeChunk scripts and documentation** (`lechunk/`, `examples/`, the `.md` files here): MIT licence, `LICENSE`.

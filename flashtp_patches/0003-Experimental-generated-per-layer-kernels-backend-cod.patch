@@ -1,7 +1,7 @@
 From aceab5be6f7b0b4807838705cf53f5fe47bca107 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sat, 14 Nov 2026 03:29:51 +0900
-Subject: [PATCH 03/16] Experimental: generated per-layer kernels
+Subject: [PATCH 03/17] Experimental: generated per-layer kernels
  (backend="codegen")
 
 flashTP_e3nn/codegen.py generates, compiles (torch load_inline, cached) and wraps

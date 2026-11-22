@@ -1,7 +1,7 @@
 From 4a99921e084385329a6c081c0813d82f838403c3 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sat, 14 Nov 2026 01:23:45 +0900
-Subject: [PATCH 01/16] Run kernels and constant-memory uploads on PyTorch's
+Subject: [PATCH 01/17] Run kernels and constant-memory uploads on PyTorch's
  current stream and device
 
 All 18 launch sites used <<<grid, block, smem>>> (legacy default stream) and the

@@ -1,21 +1,17 @@
-# Head-to-head MD: tetragonal ZrO2 (12-atom cell x n^3), NPT 300 K / 1 bar, 10 warm-up + ${steps} timed steps.
-# Same as kojyuro_try/md/in.md except the pair style, chosen by -var style:
-#   e3gnn   SevenNet (e3nn / FlashTP / prototype), SevenNet's own LAMMPS build, model = deployed .pt
-#   mliap   ML-IAP unified (MACE, NequIP, SevenNet-cueq), Kokkos, model = *.pt prepared for ML-IAP
-#   allegro pair_allegro (AOTInductor .nequip.pt2), Kokkos
-#   nequip  pair_nequip (AOTInductor .nequip.pt2), no Kokkos
+# MD benchmark: tetragonal ZrO2 (12-atom cell x n^3), NPT 300 K / 1 bar, 10 warm-up + ${steps} timed steps.
+# Serial SevenNet pair style (-var style e3gnn), model = a deployed .pt (stock, generated kernels or LeChunk).
+# LAMMPS does not substitute variables inside quotes, so neither H2H (this file's examples/ folder) nor -var model may
+# contain a space: examples/04_lammps_ladder.sh passes links without spaces.
 # field yes = Ez 0.05 V/A (SevenNet PM only). The timed run is the last "Loop time" line.
 variable       H getenv H2H
 variable       n index 4
 variable       steps index 100
-variable       style index mliap
+variable       style index e3gnn
 variable       field index no
 units          metal
 atom_style     atomic
 atom_modify    map yes
-variable       nwt string on
-if "${style} == nequip" then "variable nwt string off"   # pair_nequip requires newton pair off
-newton         ${nwt}
+newton         on
 boundary       p p p
 read_data      ${H}/md/tZrO2_12atom.lammps
 replicate      ${n} ${n} ${n}
@@ -23,9 +19,6 @@ mass           1 91.224
 mass           2 15.999
 if "${style} == e3gnn && ${field} == yes" then "pair_style e3gnn" "pair_coeff * * ${model} efield 0.0 0.0 0.05 Zr O"
 if "${style} == e3gnn && ${field} == no"  then "pair_style e3gnn" "pair_coeff * * ${model} Zr O"
-if "${style} == mliap"   then "pair_style mliap unified ${model} 0" "pair_coeff * * Zr O"
-if "${style} == allegro" then "pair_style allegro" "pair_coeff * * ${model} Zr O"
-if "${style} == nequip"  then "pair_style nequip"  "pair_coeff * * ${model} Zr O"
 neighbor       2.0 bin
 neigh_modify   every 1 delay 0 check yes
 timestep       0.001

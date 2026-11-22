@@ -1,7 +1,7 @@
 From 007768230992200ed894d886116bd7a31d282c8b Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Wed, 18 Nov 2026 19:33:09 +0900
-Subject: [PATCH 12/16] codegen: radial_mlp_tp one-chunk fallback: when all
+Subject: [PATCH 12/17] codegen: radial_mlp_tp one-chunk fallback: when all
  edges fit in one chunk, keep the activations for the backward pass instead of
  recomputing them (FLASHTP_RADIAL_FALLBACK=0 turns it off); test against the
  fallback off

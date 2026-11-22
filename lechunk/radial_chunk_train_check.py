@@ -33,7 +33,12 @@ ap.add_argument('--rep', type=int, nargs=3, default=[2, 2, 1]); ap.add_argument(
 ap.add_argument('--device', default='cpu'); ap.add_argument('--double', action='store_true')
 ap.add_argument('--reps', type=int, default=3); ap.add_argument('--mem', action='store_true')
 ap.add_argument('--batch', type=int, default=0, help='a batch of this many rattled structures (as sevenn train feeds them)')
-ap.add_argument('--tol', type=float, default=None)
+ap.add_argument('--tol', type=float, default=None, help='parameter gradients, relative (float32 1e-5, float64 1e-12)')
+ap.add_argument('--tol-e', type=float, default=None, help='energy, relative (float32 1e-6, float64 1e-12)')
+ap.add_argument('--tol-f', type=float, default=None, help='forces, eV/A (float32 5e-5, float64 1e-10)')
+ap.add_argument('--tol-s', type=float, default=None, help='stress, relative (float32 1e-4, float64 1e-10)')
+ap.add_argument('--tol-loss', type=float, default=None, help='loss, relative (float32 1e-5, float64 1e-10)')
+ap.add_argument('--modal', default=None, help='head of a multi-modal model')
 args = ap.parse_args()
 dev = torch.device(args.device)
 path = args.model if os.path.exists(args.model) else pretrained_name_to_path(args.model)
@@ -57,6 +62,11 @@ if args.double:
             data[self.key_save] = inp
         return data
     OnehotEmbedding.forward = _onehot64
+modals = list(getattr(model, 'modal_map', None) or {})
+if modals and args.modal not in modals:
+    sys.exit(f'CHECK FAILED: {args.model} is multi-modal: give --modal, one of {", ".join(modals)}')
+if args.modal and not modals:
+    sys.exit(f'CHECK FAILED: --modal {args.modal} given, but {args.model} has no modals')
 model.to(dev)
 model.train(); model.set_is_batch_data(args.batch > 0)
 
@@ -66,10 +76,15 @@ if args.batch:
     for i in range(args.batch):
         at = read(args.unitcell).repeat(tuple(args.rep)); at.rattle(0.05, seed=1 + i)
         gs.append(AtomGraphData.from_numpy_dict(dl.unlabeled_atoms_to_graph(at, cfg[KEY.CUTOFF])))
+        if args.modal:
+            gs[-1][KEY.DATA_MODALITY] = args.modal
     base = Batch.from_data_list(gs); base.to(dev)
 else:
     at = read(args.unitcell).repeat(tuple(args.rep)); at.rattle(0.05, seed=1)
-    base = AtomGraphData.from_numpy_dict(dl.unlabeled_atoms_to_graph(at, cfg[KEY.CUTOFF])); base.to(dev)
+    base = AtomGraphData.from_numpy_dict(dl.unlabeled_atoms_to_graph(at, cfg[KEY.CUTOFF]))
+    if args.modal:
+        base[KEY.DATA_MODALITY] = args.modal
+    base.to(dev)
 if args.double:
     for k in base.keys():
         if torch.is_tensor(base[k]) and base[k].is_floating_point():
@@ -93,7 +108,19 @@ def step():
 
 convs = radial_chunk_train.convert(model, args.chunk)
 radial_chunk_train.revert(model)
-TOL = args.tol if args.tol is not None else (1e-12 if args.double else 1e-5)
+if not convs:
+    sys.exit(f'CHECK FAILED: no convolution of {args.model} was converted: nothing to compare')
+if E <= args.chunk:
+    sys.exit(f'CHECK FAILED: {E} edges fit in one chunk of {args.chunk}: use a smaller --chunk or a larger --rep')
+
+
+def pick(v, single, double):
+    return v if v is not None else (double if args.double else single)
+
+
+TOL = pick(args.tol, 1e-5, 1e-12)
+TOL_E, TOL_F = pick(args.tol_e, 1e-6, 1e-12), pick(args.tol_f, 5e-5, 1e-10)
+TOL_S, TOL_L = pick(args.tol_s, 1e-4, 1e-10), pick(args.tol_loss, 1e-5, 1e-10)
 res, failed, compared, oom = {}, [], 0, []
 for tag in ('plain', 'chunked', 'chunked', 'plain'):
     (radial_chunk_train.convert(model, args.chunk) if tag == 'chunked' else radial_chunk_train.revert(model))
@@ -121,21 +148,31 @@ for tag in ('plain', 'chunked', 'chunked', 'plain'):
             (po, pg), (co, cg) = res['plain'], res['chunked']
             rec['dE'] = float((po[0] - co[0]).abs().max()); rec['dF'] = float((po[1] - co[1]).abs().max())
             rec['dS'] = float((po[2] - co[2]).abs().max()); rec['dloss'] = float((po[3] - co[3]).abs().max())
-            worst, wname, nnone = 0.0, '', 0
+            worst, wname, nnone, ngrad = 0.0, '', 0, 0
             for n, a, b in zip(names, pg, cg):
                 if (a is None) != (b is None):
                     nnone += 1; continue
                 if a is None:
                     continue
+                ngrad += 1
                 r = float((a - b).abs().max() / a.abs().max().clamp_min(1e-30))
-                if r > worst:
+                if not (r <= worst):     # a NaN too, and it stays the worst
                     worst, wname = r, n
             finite = all(bool(torch.isfinite(v).all()) for v in [*po, *co, *(q for q in [*pg, *cg] if q is not None)])
             rec.update(grad_max_rel=worst, grad_worst=wname, grad_defined_mismatch=nnone, finite=finite,
                        n_params=len(names), grad_norm=float(torch.sqrt(sum((q ** 2).sum() for q in pg if q is not None))))
             compared += 1
-            if not finite or nnone or not (worst <= TOL):
-                failed.append(tag)
+            bad = [what for what, ok in (
+                ('non-finite values', finite),
+                ('gradients defined differently', not nnone and ngrad > 0),
+                ('parameter gradients', worst <= TOL),
+                ('energy', rec['dE'] <= TOL_E * max(float(po[0].abs().max()), 1.0)),
+                ('forces', rec['dF'] <= TOL_F),
+                ('stress', rec['dS'] <= TOL_S * max(float(po[2].abs().max()), 1e-6)),
+                ('loss', rec['dloss'] <= TOL_L * max(float(po[3].abs().max()), 1e-6))) if not ok]
+            rec['pass'] = not bad
+            if bad:
+                failed.append(f'{tag} ({", ".join(bad)})')
     except torch.cuda.OutOfMemoryError as e:
         rec['oom'] = str(e)[:80]; oom.append(tag)
     print('RESULT ' + json.dumps(rec), flush=True)
@@ -143,6 +180,8 @@ if oom:
     print(f'SKIPPED (out of memory): {",".join(oom)}', flush=True)
 if not compared:
     failed.append('nothing compared')
-print('CHECK ' + ('FAILED ' + ','.join(failed) if failed else f'passed (tolerance {TOL:g}, {compared} comparisons)'),
+print('CHECK ' + ('FAILED ' + ','.join(failed) if failed else
+                  f'passed ({compared} comparisons, {convs} convolutions chunked; tolerances: gradients {TOL:g}, energy '
+                  f'{TOL_E:g}, forces {TOL_F:g}, stress {TOL_S:g}, loss {TOL_L:g})'),
       flush=True)
 sys.exit(1 if failed else 0)

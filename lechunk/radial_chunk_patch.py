@@ -23,9 +23,13 @@ about 4 (2 P + extra) bytes per edge, 1.8-2x the budget (PM-S last layer: 3.6 Gi
 Notes: convert() is meant to run just before scripting (deploy). The converted module registers the radial
 network's parameters under more paths, as aliases of the same Parameters in `weight_nn`: `weight_nn_hidden.*` (the
 hidden layers) and `w_last` (last layer), or with whole_mlp `w_1`, `w_2` and `w_last`; its state dict has these
-extra keys, so load checkpoints before converting. A module converted in one mode is not converted again in the
-other (ValueError). Second derivatives (training) are refused by the operator.
+extra keys, so load checkpoints before converting. Converting again with the same settings changes nothing; with
+other settings (mode, chunk, local_out) it raises ValueError, as does a convolution with hooks or an instance-level
+forward on itself, its radial network or its tensor product (they would be dropped or act differently). Second
+derivatives (training) are refused by the operator.
 """
+# The convolution forward below is adapted from SevenNet (sevenn/nn/convolution.py), Copyright (c) 2024 Yutack
+# Park, MIT licence: see LICENSE.SevenNet. The rest is LeChunk, MIT licence: see LICENSE.
 import os
 from typing import Dict
 
@@ -132,6 +136,24 @@ def chunk_for(P: int, chunk: int = None, chunk_bytes: int = None, extra: int = 0
     return max(MIN_CHUNK, int(chunk_bytes) // (4 * (P + extra)))
 
 
+_HOOKS = ('_forward_pre_hooks', '_forward_hooks', '_backward_pre_hooks', '_backward_hooks')
+
+
+def refuse_hooks(m: torch.nn.Module, who: str) -> None:
+    """ValueError if a convolution, its radial network or its tensor product has hooks or a forward of its own. The
+    chunked forwards bypass these modules or call them once per chunk, and replace the class's forward: such hooks
+    and overrides would be lost, or would see chunks instead of the whole. Hooks added after converting are not seen."""
+    for o in (m, *m.weight_nn.modules(), *m.convolution.modules()):
+        found = [h.strip('_') for h in _HOOKS if getattr(o, h, None)]
+        own = getattr(o, '__dict__', {}).get('forward')
+        # a TorchScript module (e.g. e3nn 0.5's compiled tensor product) keeps its own forward there: that is no override
+        if own is not None and not (isinstance(o, torch.jit.ScriptModule) and isinstance(own, torch.ScriptMethod)):
+            found.append('a forward set on the instance')
+        if found:
+            raise ValueError(f'{who}: {type(o).__name__} has {", ".join(found)}; chunking would drop it or change what '
+                             f'it does. Remove it before converting')
+
+
 def _plain_layer(L, act: bool) -> bool:
     """An e3nn FullyConnectedNet layer whose only parameter is its 2-D weight; with act, the activation is e3nn's
     normalize2mom of plain SiLU without parameters; without, no activation."""
@@ -157,8 +179,17 @@ def convert(model: torch.nn.Module, chunk: int = None, chunk_bytes: int = None, 
     from e3nn.nn import FullyConnectedNet
     plans = []   # every module is checked before any is changed
     for m in model.modules():
-        if isinstance(m, ChunkedRadialConvolution) and isinstance(m, ChunkedRadialMLPConvolution) != whole_mlp:
-            raise ValueError(f'radial_chunk_patch: {type(m).__name__} already converted in the other mode')
+        if isinstance(m, ChunkedRadialConvolution):
+            if isinstance(m, ChunkedRadialMLPConvolution) != whole_mlp:
+                raise ValueError(f'radial_chunk_patch: {type(m).__name__} already converted in the other mode')
+            extra = 2 * (m.w_1.shape[1] + m.w_2.shape[1]) if whole_mlp else 0
+            want = chunk_for(m.w_last.shape[1], chunk, chunk_bytes, extra)
+            if want != m.radial_chunk or (whole_mlp and bool(local_out) != m.local_out):
+                raise ValueError(
+                    f'radial_chunk_patch: already converted with chunk={m.radial_chunk}, '
+                    f'local_out={getattr(m, "local_out", False)}; cannot convert again with chunk={want}, '
+                    f'local_out={bool(local_out)}: build the model again')
+            continue
         if type(m) is not IrrepsScatterGatterFusedConvolution:
             if isinstance(m, IrrepsScatterGatterFusedConvolution) and not isinstance(m, ChunkedRadialConvolution):
                 import warnings
@@ -169,6 +200,7 @@ def convert(model: torch.nn.Module, chunk: int = None, chunk_bytes: int = None, 
         if type(m.weight_nn) is not FullyConnectedNet:
             raise ValueError(f'radial_chunk_patch: the radial network must be e3nn\'s FullyConnectedNet, got '
                              f'{type(m.weight_nn).__name__}')
+        refuse_hooks(m, 'radial_chunk_patch')
         layers = list(m.weight_nn.children())
         if not layers or not _plain_layer(layers[-1], False):
             raise ValueError(f'radial_chunk_patch: the radial network must end in a plain e3nn linear layer (weight '

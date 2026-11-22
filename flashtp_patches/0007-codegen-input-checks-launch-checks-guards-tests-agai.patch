@@ -1,7 +1,7 @@
 From 093772f74c05612a07170e4032f8c51c7ffaba55 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sun, 15 Nov 2026 20:04:25 +0900
-Subject: [PATCH 07/16] codegen: input checks, launch checks, guards; tests
+Subject: [PATCH 07/17] codegen: input checks, launch checks, guards; tests
  against e3nn
 
 - Every op checks shapes and devices against the layer its key names (the registry now stores in1, in2, weight
