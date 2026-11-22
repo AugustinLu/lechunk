@@ -1,7 +1,7 @@
 From 4426af66f6367a8d0fe25a26323bfe70eea6274f Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sun, 15 Nov 2026 19:01:27 +0900
-Subject: [PATCH 06/15] codegen: flashtp_gen::radial_tp, last radial layer and
+Subject: [PATCH 06/16] codegen: flashtp_gen::radial_tp, last radial layer and
  tensor product over chunks of edges
 
 w = scale * h @ wl is computed per chunk of edges in the forward pass and recomputed in the backward pass, so

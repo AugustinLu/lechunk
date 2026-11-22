@@ -12,13 +12,15 @@ usage: python deploy_chunked.py CHECKPOINT OUT [--parallel [--emb-once]] [--plai
                  patch, not part of the LeChunk preview package)
   --chunk N      N edges per chunk in every convolution;  --chunk-bytes B  budget for one chunk's weights (default 2 GiB)
 The manifest is OUT.manifest.json, written only after a successful deploy; `python deploy_chunked.py --preload
-OUT.manifest.json [MODEL.pt]` checks the deployed model files and the libraries against their hashes (and, with
-MODEL.pt, that this file is one of those models) and prints the LD_PRELOAD list (exit status 1 if anything is missing,
+OUT.manifest.json [MODEL]` checks the deployed model files and the libraries against their hashes (and, with
+MODEL, a file or the folder of a parallel deployment, that it is what the manifest describes; the model files may be
+moved together with their manifest) and prints the LD_PRELOAD list (exit status 1 if anything is missing,
 changed or not listed)."""
 import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -38,10 +40,19 @@ if len(sys.argv) in (3, 4) and sys.argv[1] == '--preload':
             m = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(f'deploy_chunked --preload: cannot read the manifest {sys.argv[2]}: {e}')
-    if len(sys.argv) == 4:     # the model about to be run must be one this manifest describes
-        mp = os.path.abspath(sys.argv[3])
-        if not os.path.isfile(mp) or not any(os.path.abspath(d['path']) == mp and d['sha256'] == sha(mp)
-                                             for d in m.get('deployed', [])):
+    here = os.path.dirname(os.path.abspath(sys.argv[2]))
+    for d in m.get('deployed', []):     # model files are recorded relative to their manifest too (since 0.0.5)
+        if 'rel' in d:
+            d['path'] = os.path.join(here, d['rel'])
+    if len(sys.argv) == 4:     # the model about to be run (a file, or a parallel deployment's folder) is this one
+        mp, listed = os.path.realpath(sys.argv[3]), {os.path.realpath(d['path']): d['sha256'] for d in m.get('deployed', [])}
+        if os.path.isdir(mp):
+            run = {os.path.join(mp, f) for f in os.listdir(mp) if f.endswith('.pt')}
+            same = bool(run) and run == set(listed)
+        else:
+            same = os.path.isfile(mp) and mp in listed
+            run = {mp}
+        if not same or any(sha(f) != listed[f] for f in run):
             sys.exit(f'deploy_chunked --preload: {sys.argv[3]} is not a model deployed with {sys.argv[2]}')
     for kind, items in (('model file', m.get('deployed', [])), ('library', m['libraries'])):
         for it in items:
@@ -63,6 +74,10 @@ ap.add_argument('--whole-mlp', action='store_true'); ap.add_argument('--local-ou
 ap.add_argument('--emb-once', action='store_true')
 ap.add_argument('--chunk', type=int, default=None); ap.add_argument('--chunk-bytes', type=int, default=None)
 args = ap.parse_args()
+_ext = os.environ.get('TORCH_EXTENSIONS_DIR', '')
+if re.search(r'[\s:]', _ext):
+    sys.exit(f'deploy_chunked: TORCH_EXTENSIONS_DIR={_ext!r} has a space or a colon: LD_PRELOAD cannot list libraries '
+             'in such a folder')
 if args.plain and (args.whole_mlp or args.local_out or args.chunk is not None or args.chunk_bytes is not None):
     sys.exit('deploy_chunked: --plain deploys without chunking; it takes none of --whole-mlp, --local-out, --chunk, '
              '--chunk-bytes')
@@ -141,7 +156,10 @@ if not args.plain and not layers:
     sys.exit('deploy_chunked: no convolution was converted')
 manifest = dict(
     checkpoint=dict(arg=args.checkpoint, path=ckpt_path, sha256=ckpt_sha),
-    deployed=[dict(path=os.path.abspath(f), sha256=sha(f)) for f in files if f.endswith('.pt')],
+    deployed=[dict(path=os.path.abspath(f), sha256=sha(f),
+                   rel=os.path.relpath(os.path.abspath(f), os.path.dirname(os.path.abspath(args.out.rstrip('/')))))
+              for f in files if f.endswith('.pt')],
+    modal=globals().get('MODAL'),               # set by deploy_modal.py
     mode='generated' if not layers else (
         'generated + chunked radial network'
         if all(L['cls'] == 'ChunkedRadialMLPConvolution' for L in layers) else 'generated + chunked radial weights'),

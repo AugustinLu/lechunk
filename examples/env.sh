@@ -13,3 +13,7 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export LECHUNK_PRELOAD_EXTRA=${LECHUNK_PRELOAD_EXTRA:-}            # extra library to preload in LAMMPS (INSTALL.md)
 # PyTorch's libraries, for LAMMPS
 export LD_LIBRARY_PATH=$(python -c 'import torch, os; print(os.path.dirname(torch.__file__))')/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+# FlashTP's folder too (flashtp_large_core...so), once it is installed
+_lc_ftp=$(python -c 'import flashTP_e3nn, os; print(os.path.dirname(flashTP_e3nn.__file__))' 2>/dev/null | tail -1)
+[ -n "$_lc_ftp" ] && export LD_LIBRARY_PATH=$_lc_ftp:$LD_LIBRARY_PATH
+unset _lc_ftp

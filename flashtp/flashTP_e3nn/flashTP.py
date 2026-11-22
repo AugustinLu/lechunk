@@ -54,14 +54,16 @@ def uvu_TP(
         e.g. with LD_PRELOAD). None reads the FLASHTP_BACKEND environment variable.
     """
     import os
-    backend = backend or os.environ.get("FLASHTP_BACKEND", "flashtp")
+    backend = backend or os.environ.get("FLASHTP_BACKEND") or "flashtp"
+    if backend not in ("flashtp", "codegen"):
+        raise ValueError(f"FlashTP: backend (or FLASHTP_BACKEND) must be 'flashtp' or 'codegen', got {backend!r}")
     if backend == "codegen" and dtype != torch.float32:
         logger.warning("FLASHTP_BACKEND=codegen supports float32 only; using FlashTP's own kernels for %s", dtype)
     if backend == "codegen" and dtype == torch.float32:
         from .codegen import GeneratedUvuTP
         logger.info("Using generated kernels (flashTP_e3nn.codegen)%s", " for TorchScript/LAMMPS" if use_lammps else "")
         return GeneratedUvuTP(irreps_in1, irreps_in2, irreps_out, instructions,
-                              run=int(os.environ.get("FLASHTP_CODEGEN_RUN", 8))).to(device)
+                              run=int(os.environ.get("FLASHTP_CODEGEN_RUN") or 8)).to(device)
 
     # Supported TensorProduct options
     # irrep_normalization = "component"

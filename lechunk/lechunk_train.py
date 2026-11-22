@@ -18,7 +18,7 @@ import radial_chunk_train  # noqa: E402
 
 import sevenn.model_build as _mb  # noqa: E402
 
-CHUNK = int(os.environ.get('LECHUNK_EDGES', 32768))
+CHUNK = int(os.environ.get('LECHUNK_EDGES') or 32768)   # unset or empty: the default
 if CHUNK < 0:
     raise ValueError(f'lechunk: LECHUNK_EDGES must be >= 0, got {CHUNK}')
 _build = _train.build_E3_equivariant_model

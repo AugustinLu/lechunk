@@ -217,6 +217,11 @@ def convert(model: torch.nn.Module, chunk: int = 32768) -> int:
     if int(chunk) <= 0:
         raise ValueError(f'radial_chunk_train: chunk must be a positive number of edges, got {chunk}')
     todo = [m for m in model.modules() if type(m) in (IrrepsScatterGatterFusedConvolution, IrrepsConvolution)]
+    other = {m.train_chunk for m in model.modules()
+             if isinstance(m, _ChunkedTrainMixin) and m.train_chunk != int(chunk)}
+    if other:
+        raise ValueError(f'radial_chunk_train: already converted with {sorted(other)} edges per chunk; call revert() '
+                         f'before converting with {int(chunk)}')
     for m in todo:
         _check(m)
     n = 0

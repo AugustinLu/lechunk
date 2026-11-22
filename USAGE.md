@@ -26,6 +26,7 @@ Three ways, same model, same LAMMPS:
   `sevenn get_model --get_parallel`). With `--whole-mlp --parallel`, `--local-out` also skips the output rows of ghost
   atoms (opt-in; it relies on every edge destination being a local atom, which SevenNet's parallel graph guarantees).
 - `--emb-once` needs a patched parallel pair style that is not part of this preview: do not use it.
+- A deployed model can be moved together with its manifest (since 0.0.5); the compiled kernel libraries cannot.
 - Deploy on the machine and in the environment where LAMMPS will run: the manifest records the paths of the compiled
   kernel libraries. A failed deploy leaves no manifest, and `--preload` refuses a model or library that changed since.
 
@@ -40,7 +41,8 @@ mpirun -np 1 -x GEN_PRELOAD -x LMP -x LECHUNK_PRELOAD_EXTRA $LECHUNK_HOME/exampl
 ```
 
 `--preload` checks the model files and every library against the hashes in the manifest, and that `m_lechunk.pt` is one of the models it describes. `lmp_preload.sh` sets `LD_PRELOAD` inside the MPI
-rank only (see INSTALL.md, Troubleshooting). Stock deployments need no preload.
+rank only (see INSTALL.md, Troubleshooting). Stock deployments need no preload. The `-x` options are Open MPI's: Intel MPI
+and MPICH pass the environment by themselves, so leave them out there (`mpirun -np 1 ...`; otherwise exit 255).
 
 ## Settings (environment variables)
 
@@ -72,7 +74,7 @@ fit (1.5-2.0× per step in the tests).
 | `examples/02_model_check.sh` | a SevenNet model with LeChunk against the same model unchunked: energy, forces, stress, radial-weight gradients, a structure without edges |
 | `lechunk/radial_chunk_train_check.py` | one training step's parameter gradients, chunked against unchunked (`--double` on the CPU for an exact check) |
 | `lechunk/radial_chunk_train_tests.py` | guards of the training path (CPU) |
-| `examples/04_lammps_ladder.sh` + `05_compare.py` | largest system per deployment in LAMMPS, then thermo of the deployments at equal size |
+| `examples/04_lammps_ladder.sh` + `05_compare.py` | largest system per deployment in LAMMPS, then thermo of the deployments at equal size (`--check`: pass or fail against tolerances; exit status 1 on failure or invalid runs) |
 
 ## Limits
 

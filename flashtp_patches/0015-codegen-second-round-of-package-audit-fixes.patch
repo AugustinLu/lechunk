@@ -1,7 +1,7 @@
 From 84826296646c7e56802a0b4e12bc0dc7f73854e8 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Thu, 19 Nov 2026 23:33:17 +0900
-Subject: [PATCH 15/15] codegen: second round of package audit fixes
+Subject: [PATCH 15/16] codegen: second round of package audit fixes
 
 - a layer library's hash includes the name of the op library it links to, so a changed op library never relinks an
   existing layer library in place (older deployments keep matching their manifests)

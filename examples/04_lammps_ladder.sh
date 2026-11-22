@@ -15,16 +15,27 @@ OUT=$PWD/runs/${N}_$(date +%Y%m%d_%H%M%S); mkdir -p "$OUT"
 # nvidia-smi samples the same card (index 0 if the scheduler hides the others from nvidia-smi).
 if [ -n "${GPU:-}" ]; then export CUDA_VISIBLE_DEVICES=$GPU
 elif [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then export CUDA_VISIBLE_DEVICES=0; fi
-SMI_GPU=${CUDA_VISIBLE_DEVICES%%,*}
-nvidia-smi -i "$SMI_GPU" -L > /dev/null 2>&1 || SMI_GPU=0
-nvidia-smi -i "$SMI_GPU" --query-gpu=name,driver_version,memory.total --format=csv | tee "$OUT/gpu.txt" || exit 1
+export CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER:-PCI_BUS_ID}       # nvidia-smi's order
+# the card CUDA will use, by UUID (an index alone can name another card under a scheduler's device isolation)
+UUID=$(python -c 'import torch; u = str(torch.cuda.get_device_properties(0).uuid); print(u if u.startswith("GPU-") else "GPU-" + u)' 2>/dev/null | tail -1)
+if [ -n "$UUID" ]; then SMI_GPU=$UUID
+else SMI_GPU=${CUDA_VISIBLE_DEVICES%%,*}; echo "warning: PyTorch gives no GPU UUID here; sampling nvidia-smi GPU $SMI_GPU" >&2; fi
+nvidia-smi -i "$SMI_GPU" --query-gpu=uuid --format=csv,noheader > /dev/null 2>&1 || { echo "ERROR: nvidia-smi cannot see GPU $SMI_GPU, which CUDA selected (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)" >&2; exit 1; }
+{ echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES  sampled GPU: $SMI_GPU"
+  nvidia-smi -i "$SMI_GPU" --query-gpu=uuid,name,driver_version,memory.total,memory.used --format=csv
+  echo "processes on this GPU at the start (none expected):"
+  nvidia-smi -i "$SMI_GPU" --query-compute-apps=pid,used_memory --format=csv,noheader
+} | tee "$OUT/gpu.txt"
 export H2H=$LECHUNK_HOME/examples
 printf 'arm\tn\tatoms\tloop_s\tus_per_atom_step\tpeak_MiB\tstatus\n' > "$OUT/summary.tsv"
 # one MPI rank: Open MPI passes variables with -x; Intel MPI and MPICH pass the whole environment by themselves. Use the
 # mpirun of the MPI that LAMMPS was built with (ldd $LMP | grep libmpi).
 if mpirun --version 2>&1 | grep -qi "open mpi"; then
   MPIRUN=(mpirun -np 1 --bind-to none -x GEN_PRELOAD -x LMP -x PATH -x LD_LIBRARY_PATH -x CUDA_VISIBLE_DEVICES
-          -x PYTORCH_CUDA_ALLOC_CONF -x OMP_NUM_THREADS -x H2H -x LECHUNK_PRELOAD_EXTRA)
+          -x PYTORCH_CUDA_ALLOC_CONF -x OMP_NUM_THREADS -x H2H -x LECHUNK_PRELOAD_EXTRA -x CUDA_DEVICE_ORDER)
+  for v in FLASHTP_RADIAL_FALLBACK FLASHTP_RADIAL_FALLBACK_FRACTION FLASHTP_RADIAL_FALLBACK_BYTES FLASHTP_GEN_CHECK_INDICES; do
+    [ -z "${!v+x}" ] || { export "$v"; MPIRUN+=(-x "$v"); }     # only those that are set
+  done
 else
   MPIRUN=(mpirun -np 1)
 fi
@@ -44,12 +55,13 @@ one() {   # one ARM N; prints the status: ok, OOM (or exits on any other failure
     -var style e3gnn -var model "$m" -var n $n -var steps 20 -log "$log" < /dev/null > "$scr" 2>&1
   local rc=$?; kill $SMI_PID 2>/dev/null; wait $SMI_PID 2>/dev/null
   local peak=$(sort -n "$OUT/${arm}_n$n.mem" | tail -1) atoms=$((12*n*n*n)) st t=- us=-
-  # ok: exit 0 and both runs complete (10 warm-up steps, then 20 timed steps) with this number of atoms;
+  # ok: exit 0, both runs complete (10 warm-up steps, then 20 timed steps) with this number of atoms, finite thermo;
   # OOM: a CUDA out-of-memory message from PyTorch or CUDA (a host-memory failure is an error, not a capacity limit)
   local loops=$(grep '^Loop time' "$log" 2>/dev/null)
   if [ $rc -eq 0 ] && [ "$(echo "$loops" | grep -c "for 10 steps with $atoms atoms")" = 1 ] &&
      [ "$(echo "$loops" | grep -c "for 20 steps with $atoms atoms")" = 1 ] && [ "$(echo "$loops" | grep -c .)" = 2 ]; then
     st=ok
+    grep -qiE '^ +[0-9]+ .*(nan|inf)' "$log" && st=nonfinite
   elif grep -qE 'CUDA out of memory|CUDA error: out of memory|OutOfMemoryError|cudaErrorMemoryAllocation' "$scr" "$log" 2>/dev/null; then
     st=OOM
   elif [ $rc -ne 0 ]; then st=fail_rc$rc
@@ -65,6 +77,8 @@ for arm in $ARMS; do
   if [ "$st" = OOM ] && [ $((n-1)) -gt $last ]; then
     st=$(one $arm $((n-1))) || exit 1; [ "$st" = ok ] && last=$((n-1))
   fi
-  echo "$arm: largest that ran $((12*last*last*last)) atoms" | tee -a "$OUT/largest.txt"
+  note=
+  [ "$n" -gt "$NMAX" ] && [ "$st" = ok ] && note=" (reached NMAX=$NMAX: not a memory limit, the real one is higher)"
+  echo "$arm: largest that ran $((12*last*last*last)) atoms$note" | tee -a "$OUT/largest.txt"
 done
-echo "results: $OUT/summary.tsv; compare thermo with: python $LECHUNK_HOME/examples/05_compare.py $OUT"
+echo "results: $OUT/summary.tsv; compare thermo with: python $LECHUNK_HOME/examples/05_compare.py $OUT --check"

@@ -4,7 +4,7 @@
 
 | GPU | PyTorch | CUDA toolkit | e3nn | SevenNet | LAMMPS |
 |---|---|---|---|---|---|
-| GH200 120 GB (sm_90), 1 to 256 GPUs | 2.5.1+cu124 | 12.4, gcc 11.4 | 0.6.0 | SevenNet-Polar public main `a22a125` (0.12.2.dev0) | stable 2 Aug 2023 update 3, `sevenn patch_lammps --flashTP` |
+| GH200 96 GB HBM3 (device name "NVIDIA GH200 120GB", sm_90), 1 to 256 GPUs | 2.5.1+cu124 | 12.4, gcc 11.4 | 0.6.0 | SevenNet-Polar public main `a22a125` (0.12.2.dev0) | stable 2 Aug 2023 update 3, `sevenn patch_lammps --flashTP` |
 | A100-SXM4 40 GB (sm_80) | 2.5.1+cu121 | 12.0, gcc 12.2 | 0.6.0 | 0.12.2.dev0 | same |
 | RTX PRO 6000 Blackwell Max-Q 96 GB (sm_120) | 2.11.0+cu128 | 12.8 (conda), gcc 13.3 | 0.6.0 | SevenNet-Polar `a22a125` | same |
 | RTX PRO 5000 Blackwell 48 GB (sm_120) | 2.11.0+cu130 | 13.0 | – | 0.12.2.dev0 (a SevenNet fork) | SevenNet-Polar's LAMMPS sources, same patch |
@@ -21,8 +21,23 @@ What ran with which code:
   whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
   `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
   at `45db706`.
+- **0.0.5** (22 Nov; FlashTP head `e221696`) fixes the open items of the audits of 20 Nov and the 0.0.4 ladder's memory
+  sampler (CHANGES.md). The zip was tested on one TITAN V (PyTorch 2.6.0+cu124, CUDA 12.6, SevenNet-Polar `a22a125`,
+  FlashTP built from `flashtp/` with pip):
+  - `01`: 311 checks, 0 failures (13 of them fail on 0.0.4), plus the stream tests with both backends (the
+    two-GPU device test skipped: one GPU); `02` with
+    SevenNet-0 and SevenNet-l3i5: passed; the training checks: passed (float64 CPU and float32 GPU);
+  - `03`-`05`: SevenNet-0, and two modals of SevenNet-MF-0 side by side; `05_compare.py --check` passed at the four
+    sizes all three deployments ran; LeChunk also ran through `pair_style e3gnn/parallel` with one rank;
+  - against 0.0.4 (SevenNet-0, LAMMPS, three alternated runs each): 1.09-1.12x faster from 2,592 to 20,736 atoms (no
+    difference outside the scatter at 768), the same memory within 4 MiB, and the same capacity: **146,004 atoms**
+    (165,888 out of memory) against 12,000 for stock and the generated kernels (15,972 out of memory), 12.2x;
+  - the ladder's choice of GPU and its memory sampler, on two RTX 2080 Ti with a stand-in for LAMMPS.
+  0.0.5 has not run on Blackwell, Ampere or Grace Hopper GPUs, on several GPUs in LAMMPS, or with SevenNet-omni. The
+  speeds quoted below and in README.md come from earlier versions.
 - **0.0.4** (20 Nov) changes only `examples/04_lammps_ladder.sh`: without `GPU=`, it keeps the GPU the scheduler
-  assigned (`CUDA_VISIBLE_DEVICES`) instead of forcing GPU 0. Tested with stand-in tools.
+  assigned (`CUDA_VISIBLE_DEVICES`) instead of forcing GPU 0. Tested with stand-in tools
+  only, which hid a bug: its memory sampler always reads GPU 0 (fixed in 0.0.5, CHANGES.md).
 - **0.0.3** (20 Nov) changes only `examples/04_lammps_ladder.sh` (it now works with Intel MPI and MPICH as well as
   Open MPI) and INSTALL.md. It ran on the RTX PRO 6000 (96 GB) with Intel MPI, PyTorch 2.11.0+cu130, CUDA 13.1, in a
   fresh environment (20 steps per size, one run per size, zero field): SevenNet-nano 6.0 ran 210,912 atoms with stock

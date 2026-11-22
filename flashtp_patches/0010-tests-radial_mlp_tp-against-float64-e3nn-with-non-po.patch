@@ -1,7 +1,7 @@
 From 45db706b670ba34cf4d575349698ec22a699fcc5 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Mon, 16 Nov 2026 01:34:12 +0900
-Subject: [PATCH 10/15] tests: radial_mlp_tp against float64 e3nn with
+Subject: [PATCH 10/16] tests: radial_mlp_tp against float64 e3nn with
  non-power-of-two constants; strict runner fails on NaN
 
 After the tri audit of 2026-11-16:

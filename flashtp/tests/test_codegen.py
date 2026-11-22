@@ -519,10 +519,79 @@ def test_index_check():
           0.0 if (r.returncode != 0 and 'out of range' in r.stderr) else 1.0, 0.0)
 
 
+@enforced
+def test_audit_20261120():
+    """Non-contiguous int32 edge indices (e.g. a transposed E x 2 tensor) give the same output and gradients in the
+    four differentiable ops; a malformed fallback setting is refused also when the edges need several chunks, or there
+    are none; run=True and an unknown backend are refused; an empty FLASHTP_CODEGEN_RUN means the default."""
+    from e3nn.nn import FullyConnectedNet
+    from flashTP_e3nn import flashTP
+    g = torch.Generator(device=DEV).manual_seed(8)
+    i1, i2, io, ins = uvu(*CASES[0][:3])
+    key = codegen.build(i1, i2, io, ins)[1].key
+    P = reference(i1, i2, io, ins).weight_numel
+    N, E, NB = 16, 100, 8
+    fc = FullyConnectedNet([NB, 16, 24, P], torch.nn.functional.silu).to(DEV)
+    w1, w2, wl, a1, b1, a2, b2, sc = mlp_args(fc)
+    src, dst = graph(N, E, False, g)
+    pairs = torch.stack([src, dst], 1)                          # E x 2: its columns are strided
+    s_, d_ = pairs[:, 0], pairs[:, 1]
+    check('test indices are non-contiguous', 1.0 if s_.is_contiguous() else 0.0, 0.0)
+    r = lambda *sh: torch.randn(*sh, generator=g, device=DEV)
+    x, y, basis, w, h = r(N, i1.dim), r(E, i2.dim), r(E, NB), r(E, P), r(E, 24)
+    gout = r(N, io.dim)
+    o = torch.ops.flashtp_gen
+    ops = dict(tp=((x, y, w), lambda a, b, c, s, d: o.tp(key, a, b, c, s, d)),
+               radial_tp=((x, y, h), lambda a, b, c, s, d: o.radial_tp(key, a, b, c, wl, sc, s, d, 32)),
+               radial_mlp_tp=((x, y, basis), lambda a, b, c, s, d: o.radial_mlp_tp(
+                   key, a, b, c, w1, w2, wl, a1, b1, a2, b2, sc, s, d, 32)),
+               radial_mlp_tp_out=((x, y, basis), lambda a, b, c, s, d: o.radial_mlp_tp_out(
+                   key, a, b, c, w1, w2, wl, a1, b1, a2, b2, sc, s, d, 32, N)))
+    for name, (inp, fn) in ops.items():
+        def both(s, d):
+            t = [v.clone().requires_grad_() for v in inp]
+            out = fn(*t, s, d)
+            return [out.detach()] + list(torch.autograd.grad(out, t, gout))
+        want = both(src, dst)
+        try:
+            got = both(s_, d_)
+            check(f'{name}: non-contiguous indices, same output and gradients', max(map(rel, got, want)), 1e-6)
+        except RuntimeError as e:
+            check(f'{name}: non-contiguous indices accepted ({str(e).splitlines()[0][:80]})', 1.0, 0.0)
+    many = lambda: o.radial_mlp_tp(key, x, y, basis, w1, w2, wl, a1, b1, a2, b2, sc, src, dst, 32)
+    none = lambda: o.radial_mlp_tp(key, x, y[:0], basis[:0], w1, w2, wl, a1, b1, a2, b2, sc, src[:0], dst[:0], 32)
+    names = ('FLASHTP_RADIAL_FALLBACK', 'FLASHTP_RADIAL_FALLBACK_BYTES', 'FLASHTP_RADIAL_FALLBACK_FRACTION',
+             'FLASHTP_BACKEND', 'FLASHTP_CODEGEN_RUN')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        for var, val in ((names[0], 'false'), (names[1], '1G'), (names[2], '5%')):
+            os.environ[var] = val
+            for what, fn in (('several chunks', many), ('no edges', none)):
+                check(f'{var}={val} refused, {what}', 0.0 if raises(fn, RuntimeError, var) else 1.0, 0.0)
+            del os.environ[var]
+        ok = raises(lambda: codegen.generate(i1, i2, io, ins, run=True), ValueError, 'run must be')
+        check('run=True refused', 0.0 if ok else 1.0, 0.0)
+        os.environ['FLASHTP_BACKEND'] = 'codgen'
+        ok = raises(lambda: flashTP.uvu_TP(i1, i2, io, ins, device=DEV), ValueError, 'FLASHTP_BACKEND')
+        check('unknown backend refused', 0.0 if ok else 1.0, 0.0)
+        os.environ['FLASHTP_BACKEND'], os.environ['FLASHTP_CODEGEN_RUN'] = 'codegen', ''
+        try:
+            flashTP.uvu_TP(i1, i2, io, ins, device=DEV)
+            ok = True
+        except ValueError:
+            ok = False
+        check('empty FLASHTP_CODEGEN_RUN = default', 0.0 if ok else 1.0, 0.0)
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
 if __name__ == '__main__':
     for t in (test_tp_against_e3nn, test_uncached_and_unsplit, test_torchscript, test_radial_tp, test_radial_mlp_tp,
               test_radial_mlp_tp_fallback, test_radial_mlp_tp_general, test_radial_mlp_tp_out, test_refusals,
-              test_guards, test_index_check):
+              test_guards, test_audit_20261120, test_index_check):
         try:
             t()
         except AssertionError as e:

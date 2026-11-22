@@ -3,7 +3,8 @@
   2. a third derivative raises (already when the second is asked with create_graph=True); plain training works;
   3. convert refuses chunk <= 0, a radial network that is not e3nn's FullyConnectedNet, and one whose activation is
      not one of SevenNet's pointwise activations (here a row-coupling one);
-  4. autocast (mixed precision) raises.
+  4. autocast (mixed precision) raises;
+  5. converting again with another chunk size raises; with the same one it changes nothing.
 usage: python radial_chunk_train_tests.py   (needs SevenNet on PYTHONPATH; exit status 1 on failure)"""
 import os
 import sys
@@ -102,6 +103,16 @@ try:
 except RuntimeError as e:
     hit = 'autocast' in str(e)
     print(f'4. autocast: RuntimeError -> {"ok" if hit else "FAILED: " + str(e)[:80]}'); ok &= hit
+rct.revert(model)
+
+# 5. converting again
+rct.convert(model, 100)
+try:
+    rct.convert(model, 128); print('5. another chunk size: accepted -> FAILED'); ok = False
+except ValueError:
+    print('5. another chunk size: refused -> ok')
+again = rct.convert(model, 100) == 0
+print(f'5. same chunk size: nothing converted again -> {"ok" if again else "FAILED"}'); ok &= again
 rct.revert(model)
 print('TESTS', 'passed' if ok else 'FAILED')
 sys.exit(0 if ok else 1)

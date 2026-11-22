@@ -1,6 +1,6 @@
 # Changes
 
-## FlashTP: upstream main `d52e414` -> `8482629`
+## FlashTP: upstream main `d52e414` -> `e221696`
 
 `d52e414` is the commit after release 0.1.0 (`0fbbbba`); the two differ only in `setup.py` and `README.md`, so the kernels are those of 0.1.0. The changes in three groups:
 
@@ -11,8 +11,8 @@
 Files changed in all:
 
 ```
- flashTP_e3nn/codegen.py                                         | 918 ++++++++++++++++++++++++++++
- flashTP_e3nn/flashTP.py                                         |  16 +-
+ flashTP_e3nn/codegen.py                                         | 919 ++++++++++++++++++++++++++++
+ flashTP_e3nn/flashTP.py                                         |  18 +-
  flashTP_e3nn/sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp.cu  |  26 +-
  .../sptp_exp_opt/bwd_bwd_sptp_linear_v2_shared_exp_double.cu    |  26 +-
  flashTP_e3nn/sptp_exp_opt/bwd_sptp_linear_shared_exp.cu         |  26 +-
@@ -33,9 +33,9 @@ Files changed in all:
  .../sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp.cu         |  24 +-
  .../sptp_exp_opt_large/fwd_sptp_linear_v2_shared_exp_double.cu  |  24 +-
  flashTP_e3nn/sptp_exp_opt_large/torch_register.cpp              |   4 +-
- tests/test_codegen.py                                           | 531 ++++++++++++++++
+ tests/test_codegen.py                                           | 600 ++++++++++++++++++
  tests/test_streams.py                                           | 210 +++++++
- 24 files changed, 1956 insertions(+), 220 deletions(-)
+ 24 files changed, 2028 insertions(+), 220 deletions(-)
 ```
 
 The same commits as patch files: `flashtp_patches/` (apply with `git am flashtp_patches/*.patch` on a clone at `d52e414`).
@@ -303,6 +303,24 @@ The ghost cost lies elsewhere; kept as an opt-in (radial_chunk_patch local_out).
  flashTP_e3nn/codegen.py | 10 ++++++----
  tests/test_codegen.py   |  3 ++-
  2 files changed, 8 insertions(+), 5 deletions(-)
+### e221696 codegen: fixes for the audits of 20 Nov (package 0.0.5)
+
+- the four differentiable ops (tp, radial_tp, radial_mlp_tp, radial_mlp_tp_out)
+  accept non-contiguous int32 edge indices;
+- the fallback settings are parsed on every call, so a malformed one is refused
+  also when the edges need several chunks or there are none;
+- SiLU derivative in the radial_mlp_tp backward: at::silu_backward (one kernel)
+  instead of six elementwise operations;
+- run=True and an unknown backend are refused; an empty FLASHTP_CODEGEN_RUN
+  means the default.
+
+test_codegen.py: test_audit_20261120 (13 checks fail before this commit).
+
+
+ flashTP_e3nn/codegen.py | 27 +++++++++++++-------------
+ flashTP_e3nn/flashTP.py |  6 ++++--
+ tests/test_codegen.py   | 71 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 88 insertions(+), 16 deletions(-)
 
 ## SevenNet
 
@@ -315,9 +333,20 @@ No SevenNet file is changed. `lechunk/` holds the scripts that convert SevenNet'
 - `radial_chunk_train.py`: only SevenNet's pointwise activations accepted; autocast refused. `lechunk_train.py`: negative `LECHUNK_EDGES` refused; also hooks `sevenn.model_build`; fails if the model was never built through the hook.
 - `radial_chunk_check.py`: checkpoint files accepted; tolerances and an exit status; every repeat compared. `radial_chunk_train_check.py`: an out-of-memory run no longer passes; `radial_chunk_train_tests.py`: tests of the new refusals.
 
+### 0.0.5 (22 Nov): the open items of the audits of 20 Nov
+
+- FlashTP: the differentiable ops accept non-contiguous int32 edge indices; malformed `FLASHTP_RADIAL_FALLBACK*` settings are refused at the first call at any size; the SiLU derivative in the backward pass uses PyTorch's fused `silu_backward`; an unknown `FLASHTP_BACKEND` and `run=True` are refused; an empty `FLASHTP_CODEGEN_RUN` means the default.
+- `deploy_chunked.py`: models can be moved with their manifest; `--preload` also takes the folder of a parallel deployment; a `TORCH_EXTENSIONS_DIR` with a space or colon is refused. `deploy_modal.py`: usage message; the manifest records the modal.
+- `radial_chunk_train.py` refuses a second conversion with another chunk size; an empty `LECHUNK_EDGES` means the default.
+- `examples/03_deploy.sh`: the modal is part of the name; all three deployments are built in a staging folder and replace the previous ones only when all succeeded. **Names change for multi-modal models** (`7net-omni_mpa` where it was `7net-omni`).
+- **Bug in 0.0.4**: its ladder tested the selected GPU with `nvidia-smi -i GPU -L`, which nvidia-smi always refuses, so it always sampled the memory of GPU 0. On a node with several GPUs the peak_MiB column of 0.0.4 is that of GPU 0, whichever GPU ran LAMMPS; timings and largest sizes are not affected.
+- `examples/04_lammps_ladder.sh`: samples the GPU by UUID and records it; non-finite thermo is an error; says when NMAX, not memory, ended the ladder; passes the fallback settings through Open MPI.
+- `examples/05_compare.py`: exit status 1 on missing or invalid runs; `--check` compares against tolerances.
+- `examples/env.sh` adds FlashTP's folder to `LD_LIBRARY_PATH`.
+
 ### 0.0.4 (20 Nov)
 
-- `examples/04_lammps_ladder.sh`: without `GPU=`, it keeps the GPU the scheduler assigned (`CUDA_VISIBLE_DEVICES`) instead of forcing GPU 0, which could pick another job's card on a multi-GPU node; nvidia-smi samples the same card.
+- `examples/04_lammps_ladder.sh`: without `GPU=`, it keeps the GPU the scheduler assigned (`CUDA_VISIBLE_DEVICES`) instead of forcing GPU 0, which could pick another job's card on a multi-GPU node; nvidia-smi was meant to sample the same card (it did not: see 0.0.5).
 
 ### 0.0.3 (20 Nov)
 

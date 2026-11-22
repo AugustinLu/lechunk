@@ -1,7 +1,7 @@
 From c3fbfc024867be07a22fa939df6d60a7d42c79f7 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sat, 14 Nov 2026 04:49:24 +0900
-Subject: [PATCH 04/15] codegen: keep PyTorch headers out of the CUDA file
+Subject: [PATCH 04/16] codegen: keep PyTorch headers out of the CUDA file
  (first build 3.5-5x faster)
 
 The generated .cu now holds only the kernels and extern "C" launch functions

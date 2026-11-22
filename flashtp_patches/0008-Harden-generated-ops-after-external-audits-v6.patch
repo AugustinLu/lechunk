@@ -1,7 +1,7 @@
 From 24a470c75ecef10967ac634562f4ea8c264118f5 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sun, 15 Nov 2026 21:43:40 +0900
-Subject: [PATCH 08/15] Harden generated ops after external audits (v6)
+Subject: [PATCH 08/16] Harden generated ops after external audits (v6)
 
 - generator: lock around generation and load_inline; run must be 1-64
 - toolchain and GPU architecture in the generated source (library hash)

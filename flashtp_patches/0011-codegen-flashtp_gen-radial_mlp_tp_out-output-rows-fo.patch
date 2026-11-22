@@ -1,7 +1,7 @@
 From 6188335147c863f94a6f29b8f47596e2afb78d97 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Tue, 17 Nov 2026 07:36:23 +0900
-Subject: [PATCH 11/15] codegen: flashtp_gen::radial_mlp_tp_out, output rows
+Subject: [PATCH 11/16] codegen: flashtp_gen::radial_mlp_tp_out, output rows
  for local atoms only (opt-in)
 
 Parallel LAMMPS (e3gnn/parallel): destinations are always local atoms, so the

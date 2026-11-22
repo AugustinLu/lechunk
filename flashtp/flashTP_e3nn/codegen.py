@@ -484,7 +484,7 @@ class Tp : public torch::autograd::Function<Tp> {
   }
 };
 Tensor op_tp(std::string key, Tensor in1, Tensor in2, Tensor w, Tensor src, Tensor dst) {
-  return Tp::apply(key, in1.contiguous(), in2.contiguous(), w.contiguous(), src, dst);
+  return Tp::apply(key, in1.contiguous(), in2.contiguous(), w.contiguous(), src.contiguous(), dst.contiguous());
 }
 // Last radial layer and tensor product over chunks of edges: the per-edge weights w = scale * h @ wl exist only for
 // one chunk at a time (forward), and are recomputed chunk by chunk in the backward pass, so memory holds h (edges x
@@ -554,8 +554,8 @@ class RadialTp : public torch::autograd::Function<RadialTp> {
 };
 Tensor op_radial_tp(std::string key, Tensor in1, Tensor in2, Tensor h, Tensor wl, double scale, Tensor src,
                     Tensor dst, int64_t chunk) {
-  return RadialTp::apply(key, in1.contiguous(), in2.contiguous(), h.contiguous(), wl.contiguous(), scale, src, dst,
-                         chunk);
+  return RadialTp::apply(key, in1.contiguous(), in2.contiguous(), h.contiguous(), wl.contiguous(), scale,
+                         src.contiguous(), dst.contiguous(), chunk);
 }
 // The whole radial network (e3nn FullyConnectedNet [nb, k1, k2, nw] with SiLU hidden layers, as SevenNet builds it)
 // and the tensor product over chunks of edges: only the radial basis (edges x nb) is kept for the backward pass;
@@ -594,10 +594,6 @@ static inline int64_t fallback_cap_bytes(const c10::Device& dev) {
   const auto* prop = at::cuda::getDeviceProperties(dev.index());
   return (int64_t)(frac * (double)prop->totalGlobalMem);
 }
-static inline Tensor silu_prime(const Tensor& p) {
-  auto sg = torch::sigmoid(p);
-  return sg * (1 + p * (1 - sg));
-}
 class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
  public:
   static Tensor forward(AutogradContext* ctx, std::string key, Tensor in1, Tensor in2, Tensor basis, Tensor w1,
@@ -631,7 +627,10 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
     // The kept tensors of every convolution stay alive until the backward pass, so the cap bounds what each may add.
     // FLASHTP_RADIAL_FALLBACK=0 turns it off (always recompute).
     const int64_t keep_bytes = 4 * E * (2 * w1.size(1) + 2 * w2.size(1) + e.nw);
-    const bool keep = E > 0 && E <= chunk && fallback_enabled() && keep_bytes <= fallback_cap_bytes(in1.device());
+    // both settings are read on every call, whatever E is, so a malformed one fails at the first call
+    const bool fallback = fallback_enabled();
+    const int64_t cap = fallback_cap_bytes(in1.device());
+    const bool keep = fallback && E > 0 && E <= chunk && keep_bytes <= cap;
     Tensor kp1, kg1, kp2, kh, kwc;
     for (int64_t s = 0; s < E; s += chunk) {
       const int64_t n = std::min(chunk, E - s);
@@ -710,12 +709,12 @@ class RadialMlpTp : public torch::autograd::Function<RadialMlpTp> {
       if (glw) dWl.addmm_(h.t(), dwc, 1.0, scale);
       auto dp2 = at::mm(dwc, wlsT);                         // dL/dh
       dwc = Tensor(); h = Tensor();
-      dp2.mul_(silu_prime(p2)).mul_(b2);                    // dL/dp2
+      dp2 = at::silu_backward(dp2, p2).mul_(b2);            // dL/dp2 (one kernel: dp2 * silu'(p2))
       p2 = Tensor();
       if (g2w) dW2.addmm_(g1.t(), dp2, 1.0, a2);
       auto dp1 = at::mm(dp2, w2aT);                         // dL/dg1
       dp2 = Tensor(); g1 = Tensor();
-      dp1.mul_(silu_prime(p1)).mul_(b1);                    // dL/dp1
+      dp1 = at::silu_backward(dp1, p1).mul_(b1);            // dL/dp1
       if (g1w) dW1.addmm_(bc.t(), dp1, 1.0, a1);
       if (gb) { auto dbc = dB.narrow(0, s, n); at::mm_out(dbc, dp1, w1aT); }
     }
@@ -727,14 +726,16 @@ Tensor op_radial_mlp_tp(std::string key, Tensor in1, Tensor in2, Tensor basis, T
                         double a1, double b1, double a2, double b2, double scale, Tensor src, Tensor dst,
                         int64_t chunk) {
   return RadialMlpTp::apply(key, in1.contiguous(), in2.contiguous(), basis.contiguous(), w1.contiguous(),
-                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src, dst, chunk, -1);
+                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src.contiguous(), dst.contiguous(),
+                            chunk, -1);
 }
 Tensor op_radial_mlp_tp_out(std::string key, Tensor in1, Tensor in2, Tensor basis, Tensor w1, Tensor w2, Tensor wl,
                             double a1, double b1, double a2, double b2, double scale, Tensor src, Tensor dst,
                             int64_t chunk, int64_t n_out) {
   TORCH_CHECK(n_out >= 0, "radial_mlp_tp_out: n_out must be >= 0");
   return RadialMlpTp::apply(key, in1.contiguous(), in2.contiguous(), basis.contiguous(), w1.contiguous(),
-                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src, dst, chunk, n_out);
+                            w2.contiguous(), wl.contiguous(), a1, b1, a2, b2, scale, src.contiguous(), dst.contiguous(),
+                            chunk, n_out);
 }
 }  // namespace flashtp_gen_impl
 
@@ -797,7 +798,7 @@ def _fingerprint():
 def generate(irreps_in1, irreps_in2, irreps_out, instructions, run=8, stage=True, split=None, cache_k=None):
     """split / cache_k: None = per-op defaults (SPLIT, CACHE); a bool / int applies to all three ops.
     run: edges per warp, 1-64 (the 32-bit edge-count guard of the ops assumes run <= 64)."""
-    if not (isinstance(run, int) and 1 <= run <= 64):
+    if isinstance(run, bool) or not (isinstance(run, int) and 1 <= run <= 64):
         raise ValueError(f'codegen: run must be an integer in [1, 64], got {run!r}')
     with _GEN_LOCK:
         return _generate(irreps_in1, irreps_in2, irreps_out, instructions, run, stage, split, cache_k)

@@ -1,7 +1,7 @@
 From f190fcc76946ea707608050b124d4e4c4f3c483d Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sat, 14 Nov 2026 02:59:22 +0900
-Subject: [PATCH 02/15] Sum dL/din2 over execs inside the backward kernels
+Subject: [PATCH 02/16] Sum dL/din2 over execs inside the backward kernels
 
 The backward and double-backward kernels wrote one dL/din2 row per (edge, exec)
 into an (edges, execs*in2) buffer that PyTorch then summed. Each warp now adds its

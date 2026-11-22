@@ -1,7 +1,7 @@
 From de62697c2fce5bd327bbb8031aa31c8da5e56212 Mon Sep 17 00:00:00 2001
 From: Augustin Lu <augustinlu@gmail.com>
 Date: Sun, 15 Nov 2026 22:45:04 +0900
-Subject: [PATCH 09/15] codegen: flashtp_gen::radial_mlp_tp, the whole radial
+Subject: [PATCH 09/16] codegen: flashtp_gen::radial_mlp_tp, the whole radial
  network and tensor product over chunks of edges
 
 The two SiLU hidden layers of SevenNet's radial network (e3nn FullyConnectedNet
