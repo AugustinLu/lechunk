@@ -33,8 +33,29 @@ What ran with which code:
     difference outside the scatter at 768), the same memory within 4 MiB, and the same capacity: **146,004 atoms**
     (165,888 out of memory) against 12,000 for stock and the generated kernels (15,972 out of memory), 12.2x;
   - the ladder's choice of GPU and its memory sampler, on two RTX 2080 Ti with a stand-in for LAMMPS.
-  0.0.5 has not run on Blackwell, Ampere or Grace Hopper GPUs, on several GPUs in LAMMPS, or with SevenNet-omni. The
-  speeds quoted below and in README.md come from earlier versions.
+  The same code was then benchmarked against 0.0.4 on eight more machines (22 Nov; LAMMPS and FlashTP built there,
+  SevenNet-Polar `a22a125`; 311 checks and 0 failures on each). SevenNet-0, one GPU, largest system that ran:
+
+  | GPU | stock | LeChunk 0.0.4 and 0.0.5 | ratio |
+  |---|---|---|---|
+  | RTX 2080 Ti 11 GB | 12,000 | 127,776 | 10.6x |
+  | RTX 3090 24 GB | 26,364 | 357,492 | 13.6x |
+  | RTX 4080 SUPER 16 GB | 15,972 | 236,196 | 14.8x |
+  | RTX 4090 24 GB (three machines) | 26,364 | 357,492 | 13.6x |
+  | RTX PRO 5000 Blackwell 48 GB | 49,152 | 768,000 | 15.6x |
+  | A100 PCIe 80 GB | 96,000 | 1,245,876 | 13.0x |
+
+  - 0.0.5 against 0.0.4, from 6,144 atoms (three alternated runs each): 1.09-1.18x faster with SevenNet-0, 1.07-1.10x
+    with SevenNet-l3i5, 1.04-1.06x with SevenNet-omni (two GPUs: RTX 4090, RTX PRO 5000). The power-capped A100 needed
+    longer runs (five of 100 steps each): 1.09x with SevenNet-0. At 768 atoms the difference is within the scatter.
+  - SevenNet-omni capacity as with 0.0.4: 69,984 atoms on the RTX 4090 (17.0x), 146,004 on the RTX PRO 5000 (16.7x).
+  - Several GPUs (`pair_style e3gnn/parallel`, SevenNet-0): forces within 4.1e-5 eV/A of serial stock, as for stock's
+    own parallel deployment; 0.0.4 and 0.0.5 within 2e-6 of each other. Total capacity, stock to LeChunk: 20,736 to
+    127,776 atoms (two RTX 2080 Ti, 6.2x), 49,152 to 393,216 (two RTX 4090, 8.0x), 69,984 to 559,872 (three RTX 4090,
+    8.0x). The parallel pair style needs much more memory per atom, so with LeChunk two GPUs hold only 1.0-1.1x the
+    atoms of one.
+  0.0.5 has not run on Grace Hopper, or on more than three GPUs. The speeds quoted below and in README.md come from
+  earlier versions.
 - **0.0.4** (20 Nov) changes only `examples/04_lammps_ladder.sh`: without `GPU=`, it keeps the GPU the scheduler
   assigned (`CUDA_VISIBLE_DEVICES`) instead of forcing GPU 0. Tested with stand-in tools
   only, which hid a bug: its memory sampler always reads GPU 0 (fixed in 0.0.5, CHANGES.md).
