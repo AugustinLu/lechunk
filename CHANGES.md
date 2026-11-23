@@ -349,19 +349,19 @@ No SevenNet file is changed. `lechunk/` holds the scripts that convert SevenNet'
 - `radial_chunk_train.py`: only SevenNet's pointwise activations accepted; autocast refused. `lechunk_train.py`: negative `LECHUNK_EDGES` refused; also hooks `sevenn.model_build`; fails if the model was never built through the hook.
 - `radial_chunk_check.py`: checkpoint files accepted; tolerances and an exit status; every repeat compared. `radial_chunk_train_check.py`: an out-of-memory run no longer passes; `radial_chunk_train_tests.py`: tests of the new refusals.
 
-### 0.0.6 (22 Nov): the findings of the audit of 0.0.5
+### 0.0.6 (23 Nov): the findings of the audit of 0.0.5
 
 No kernel and no operator changes: `codegen.py` is byte-identical to 0.0.5.
 
 - **Correction**: 0.0.2-0.0.5 said that SevenNet-Polar `a22a125` keeps per-edge arrays on the stack. It does not; upstream SevenNet 0.13.0 does (segfault at 2,592 and 12,000 atoms with an 8 MB stack).
 - **Wrong species, now refused**: SevenNet's deploy writes LAMMPS's species list in the order of the `type_map` keys. `deploy_chunked.py` and `examples/03_deploy.sh` refuse a checkpoint where that is not the index order (`deploy_chunked.py --check-checkpoint CHECKPOINT` for use before `sevenn get_model`).
 - **Checkpoint overwritten, now refused**: an output that is the checkpoint itself or a link to it.
-- **False passes, now failures**: `05_compare.py --check` with a failed, missing or never-compared arm; the model check without a comparison over several chunks, or with a NaN behind another value; the training check with no converted convolution, or with energy, forces, stress or loss out of tolerance. `01_unit_tests.sh` says when the two-GPU test was skipped.
+- **False passes, now failures**: `05_compare.py --check` with a failed, missing or never-compared arm; the model check without a comparison over several chunks, or with a NaN behind another value; the training check with no converted convolution, with all edges in one chunk, or with energy, forces, stress or loss out of tolerance; a NaN gradient is now also the one it reports. `01_unit_tests.sh` says when the two-GPU test was skipped.
 - `deploy_chunked.py`: builds in a staging folder, so a failed deploy leaves the previous model and manifest; manifests record the final paths; `--preload` follows links and refuses an empty library list; folders with a space, colon or comma are refused, also the default cache.
-- `radial_chunk_patch.py`, `radial_chunk_train.py`: convolutions with hooks or overridden forwards are refused; a second inference conversion with other settings is refused.
+- `radial_chunk_patch.py`, `radial_chunk_train.py`: convolutions with hooks or overridden forwards are refused, process-wide module hooks give a warning; a second inference conversion with other settings is refused.
 - Both checks take `--modal` (`02_model_check.sh MODEL MODAL`); the model check also `--cell`.
-- `examples/env.sh` works in zsh and stops if it does not find the package. `03_deploy.sh`: `LECHUNK_NAME`, and a lock while publishing. `04_lammps_ladder.sh`: works in folders with spaces; TERM stops LAMMPS and the sampler; NMAX below 4 refused; MIG UUIDs accepted (not tested); missing memory samples reported; a hint after exit 134. `lmp_preload.sh` keeps an existing `LD_PRELOAD`.
-- USAGE.md: a complete parallel LAMMPS example, and distributed training (`-d`) from graphs built first. From raw structures SevenNet's ranks race on the graph cache (6 of 30 two-GPU starts failed, without LeChunk), and its Logger hides errors of ranks other than 0, so that the run hangs.
+- `examples/env.sh` works in zsh and stops if it does not find the package. `03_deploy.sh`: `LECHUNK_NAME`, and a lock while publishing. `04_lammps_ladder.sh`: works in folders with spaces; TERM stops LAMMPS and the sampler; NMAX below 4 refused; MIG UUIDs accepted (not tested); missing memory samples reported; a hint after exit 134. `lmp_preload.sh` keeps an existing `LD_PRELOAD`. `examples/md/in.h2h` keeps only SevenNet's serial pair style (the ML-IAP, Allegro and NequIP branches of the head-to-head study are not part of the package).
+- USAGE.md and INSTALL.md: paths quoted in every command; INSTALL's cache folder as in env.sh. USAGE.md: a complete parallel LAMMPS example, and distributed training (`-d`) from graphs built first. From raw structures SevenNet's ranks race on the graph cache (6 of 30 two-GPU starts failed, without LeChunk), and its Logger hides errors of ranks other than 0, so that the run hangs.
 - FlashTP reports itself as `0.1.0+lechunk0.0.6`. SevenNet's MIT notice is included (`LICENSE.SevenNet`). The folder is named after the version.
 
 ### 0.0.5 (22 Nov): the open items of the audits of 20 Nov

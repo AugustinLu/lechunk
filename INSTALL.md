@@ -36,7 +36,7 @@ Then set, in every shell that deploys or runs models (`examples/env.sh` holds al
 
 ```bash
 export TORCH_CUDA_ARCH_LIST=8.9                     # your GPU: 7.0 V100/TITAN V, 8.0 A100, 8.9 RTX 4090, 9.0 H100/GH200, 12.0 RTX PRO Blackwell
-export TORCH_EXTENSIONS_DIR=$HOME/.cache/lechunk_ext/$(basename "$CONDA_PREFIX")_sm$(echo "$TORCH_CUDA_ARCH_LIST" | tr -d .)
+export TORCH_EXTENSIONS_DIR=$HOME/.cache/lechunk_ext/$(basename "${CONDA_PREFIX:-env}")_sm$(echo "$TORCH_CUDA_ARCH_LIST" | tr -d '.' | tr ';, ' '___')
                                                       # where the per-layer kernel libraries are built and kept;
                                                       # LAMMPS loads them from here, so keep it (not /tmp). One folder
                                                       # per environment and GPU type. No space, colon or comma in it
@@ -45,10 +45,10 @@ export TORCH_EXTENSIONS_DIR=$HOME/.cache/lechunk_ext/$(basename "$CONDA_PREFIX")
 ## 2. FlashTP (this folder's copy)
 
 ```bash
-cd $LECHUNK_HOME/flashtp
+cd "$LECHUNK_HOME/flashtp"
 pip install -r requirements.txt
 CUDA_ARCH_LIST="$(echo "$TORCH_CUDA_ARCH_LIST" | tr -d .)" pip install . --no-build-isolation   # your GPU without the dot; up to 10 minutes
-cd $LECHUNK_HOME
+cd "$LECHUNK_HOME"
 python -c "import flashTP_e3nn, flashTP_e3nn.codegen as c; print(flashTP_e3nn.__version__, flashTP_e3nn.__file__, c.__file__)"
 ```
 
@@ -72,7 +72,7 @@ cmake ../cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_MPI=ON -DBUILD_OMP=OFF \
   -DCMAKE_CUDA_ARCHITECTURES="$(echo "$TORCH_CUDA_ARCH_LIST" | tr -d .)" -DMKL_INCLUDE_DIR=$CONDA_PREFIX/include
 make -j 8
 export LMP=$PWD/lmp
-cd $LECHUNK_HOME
+cd "$LECHUNK_HOME"
 ```
 
 SevenNet's own LAMMPS instructions apply (MKL headers, MPI); nothing in this step is specific to LeChunk. Use a LAMMPS
@@ -107,7 +107,7 @@ structure without edges) and prints the peak memory of a model call; it ends wit
 | `library changed since deployment` or `model file changed since deployment` | the cached kernel library or the model was rebuilt after the deploy: deploy again |
 | LAMMPS: `Segmentation fault` (exit 139) at the first step, from a few thousand atoms on | the pair styles of upstream SevenNet 0.13.0 keep per-edge arrays on the stack; with an 8 MB stack limit they overflow (reproduced at 2,592 and 12,000 atoms). `examples/lmp_preload.sh` lifts the limit (`ulimit -s unlimited`); when you run LAMMPS yourself, run `ulimit -s unlimited` first. SevenNet-Polar `a22a125` allocates them on the heap and ran both sizes with 8 MB; its parallel style keeps one array of natoms + 1 integers on the stack, which would overflow 8 MB near 2 million atoms |
 | ladder: exit 255 with `unrecognized argument x` | the `mpirun` on `PATH` is Intel MPI (e.g. oneAPI loaded by the login shell) while the examples before 0.0.3 used Open MPI options. Since 0.0.3 the ladder detects the MPI. LAMMPS must be run with the same MPI it was built with: `ldd $LMP \| grep libmpi` |
-| LAMMPS: `flashtp_large_core...so: cannot open shared object file` | add FlashTP's folder to the library path: `export LD_LIBRARY_PATH=$(python -c 'import flashTP_e3nn, os; print(os.path.dirname(flashTP_e3nn.__file__))'):$LD_LIBRARY_PATH` |
+| LAMMPS: `flashtp_large_core...so: cannot open shared object file` | add FlashTP's folder to the library path: `FTP=$(python -c 'import flashTP_e3nn, os; print(os.path.dirname(flashTP_e3nn.__file__))') && export LD_LIBRARY_PATH=$FTP:$LD_LIBRARY_PATH` |
 | ladder stops with `fail_rc134` near the GPU's memory limit, and the `.screen` file has a backtrace but no message | seen with a conda libstdc++ that does not print C++ exceptions: the abort is an out-of-memory error without its text. Load the system's library first, `export LECHUNK_PRELOAD_EXTRA=/usr/lib/x86_64-linux-gnu/libstdc++.so.6`, and the ladder reports OOM |
 | a deploy fails or loads a stale library after a PyTorch or CUDA upgrade | use a new `TORCH_EXTENSIONS_DIR` for each environment and GPU type (as `examples/env.sh` does) |
 | errors while several processes deploy at once | the first deploy of a layer compiles it into the cache; deploy once, then start parallel jobs (they only load) |

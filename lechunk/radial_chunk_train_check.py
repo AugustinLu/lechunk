@@ -156,7 +156,7 @@ for tag in ('plain', 'chunked', 'chunked', 'plain'):
                     continue
                 ngrad += 1
                 r = float((a - b).abs().max() / a.abs().max().clamp_min(1e-30))
-                if not (r <= worst):     # a NaN too, and it stays the worst
+                if worst == worst and not (r <= worst):     # a NaN too; once worst is NaN (worst != worst) it stays
                     worst, wname = r, n
             finite = all(bool(torch.isfinite(v).all()) for v in [*po, *co, *(q for q in [*pg, *cg] if q is not None)])
             rec.update(grad_max_rel=worst, grad_worst=wname, grad_defined_mismatch=nnone, finite=finite,

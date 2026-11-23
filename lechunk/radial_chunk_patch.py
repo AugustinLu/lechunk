@@ -137,6 +137,14 @@ def chunk_for(P: int, chunk: int = None, chunk_bytes: int = None, extra: int = 0
 
 
 _HOOKS = ('_forward_pre_hooks', '_forward_hooks', '_backward_pre_hooks', '_backward_hooks')
+_GLOBAL_HOOKS = ('_global_forward_pre_hooks', '_global_forward_hooks', '_global_backward_pre_hooks',
+                 '_global_backward_hooks')
+
+
+def global_hooks() -> list:
+    """Process-wide module hooks (torch.nn.modules.module.register_module_*_hook) that are registered now."""
+    from torch.nn.modules import module as tm
+    return [h.strip('_') for h in _GLOBAL_HOOKS if getattr(tm, h, None)]
 
 
 def refuse_hooks(m: torch.nn.Module, who: str) -> None:
@@ -152,6 +160,11 @@ def refuse_hooks(m: torch.nn.Module, who: str) -> None:
         if found:
             raise ValueError(f'{who}: {type(o).__name__} has {", ".join(found)}; chunking would drop it or change what '
                              f'it does. Remove it before converting')
+    g = global_hooks()
+    if g:   # a warning, not a refusal: profilers and debuggers register such hooks
+        import warnings
+        warnings.warn(f'{who}: process-wide module hooks are registered ({", ".join(g)}): in the converted convolutions '
+                      'they see the radial network once per chunk, or not at all', stacklevel=2)
 
 
 def _plain_layer(L, act: bool) -> bool:

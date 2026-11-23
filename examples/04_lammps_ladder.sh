@@ -124,4 +124,4 @@ for arm in $ARMS; do
   [ "$n" -gt "$NMAX" ] && [ "$ST" = ok ] && note=" (reached NMAX=$NMAX: not a memory limit, the real one is higher)"
   echo "$arm: largest that ran $((12*last*last*last)) atoms$note" | tee -a "$OUT/largest.txt"
 done
-echo "results: $OUT/summary.tsv; compare thermo with: python $LECHUNK_HOME/examples/05_compare.py $OUT --check"
+echo "results: $OUT/summary.tsv; compare thermo with: python \"$LECHUNK_HOME/examples/05_compare.py\" \"$OUT\" --check"

@@ -1,7 +1,7 @@
 # MD benchmark: tetragonal ZrO2 (12-atom cell x n^3), NPT 300 K / 1 bar, 10 warm-up + ${steps} timed steps.
 # Serial SevenNet pair style (-var style e3gnn), model = a deployed .pt (stock, generated kernels or LeChunk).
-# LAMMPS does not substitute variables inside quotes, so neither H2H (this file's examples/ folder) nor -var model may
-# contain a space: examples/04_lammps_ladder.sh passes links without spaces.
+# ${model} is substituted when an if command below runs its quoted command, and that line is then split on spaces: neither
+# H2H (this file's examples/ folder) nor -var model may contain a space. examples/04_lammps_ladder.sh passes links.
 # field yes = Ez 0.05 V/A (SevenNet PM only). The timed run is the last "Loop time" line.
 variable       H getenv H2H
 variable       n index 4
