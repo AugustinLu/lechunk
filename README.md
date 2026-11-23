@@ -60,15 +60,20 @@ The steps in short; [INSTALL.md](INSTALL.md) has every command, in order, from t
 
 ## What to expect
 
-Measured with SevenNet-omni (`mpa` head), tetragonal ZrO2, NPT, 20 MD steps per size, one run per size. The ladder of
-sizes is coarse, so each ratio has a bracket: the true one lies between it (the size that failed is counted on the
-other side).
+Tetragonal ZrO2, NPT, 20 MD steps per size, one run per size, one GPU. The ladder of sizes is coarse, so each ratio
+has a bracket: the true one lies between it (the size that failed is counted on the other side). SevenNet-omni with
+its `mpa` head; SevenNet-nano 4.5 Å is SevenNet 0.13's pretrained nano model.
 
-| GPU | stock: FlashTP's kernels from | largest system, stock | largest system, LeChunk | ratio (bracket) | LeChunk version |
-|---|---|---|---|---|---|
-| RTX 4090 (24 GB) | this folder (with its two fixes) | 4,116 atoms | 69,984 atoms | 17.0× (11.4-20.0) | 0.0.5 |
-| RTX PRO 5000 Blackwell (48 GB) | this folder (with its two fixes) | 8,748 | 146,004 | 16.7× (12.2-19.0) | 0.0.5 |
-| RTX PRO 6000 Blackwell Max-Q (96 GB) | an untouched FlashTP 0.1.0 | 20,736 | 292,668 | 14.1× (11.1-15.6) | before 0.0.1 |
+| GPU | model | stock: FlashTP's kernels from | largest system, stock | largest system, LeChunk | ratio (bracket) | LeChunk version |
+|---|---|---|---|---|---|---|
+| RTX 4090 (24 GB) | SevenNet-omni | this folder (with its two fixes) | 4,116 atoms | 69,984 atoms | 17.0× (11.4-20.0) | 0.0.5 |
+| | SevenNet-0 | this folder (with its two fixes) | 26,364 | 357,492 | 13.6× (10.9-14.9) | 0.0.5 |
+| | SevenNet-nano 4.5 Å | an untouched FlashTP 0.1.0 | 96,000 | 658,464 | 6.9× (5.9-7.4) | before 0.0.1 |
+| RTX PRO 5000 Blackwell (48 GB) | SevenNet-omni | this folder (with its two fixes) | 8,748 | 146,004 | 16.7× (12.2-19.0) | 0.0.5 |
+| | SevenNet-0 | this folder (with its two fixes) | 49,152 | 768,000 | 15.6× (13.0-16.8) | 0.0.5 |
+| RTX PRO 6000 Blackwell Max-Q (96 GB) | SevenNet-omni | an untouched FlashTP 0.1.0 | 20,736 | 292,668 | 14.1× (11.1-15.6) | before 0.0.1 |
+| | SevenNet-0 | LeChunk 0.0.3's FlashTP | 111,132 | 1,500,000 | 13.5× (11.7-14.3) | 0.0.3 |
+| | SevenNet-nano 6.0 | LeChunk 0.0.3's FlashTP | 210,912 | 2,107,392 | 10.0× (8.9-10.5) | 0.0.3 |
 
 0.0.6 changes no kernel and no operator of 0.0.5. The speeds below come from an earlier version (`e07067e`, before
 0.0.1). On the 96 GB card at 20,736 atoms LeChunk took 40.0 µs per atom and step, against 78.3 for stock FlashTP and

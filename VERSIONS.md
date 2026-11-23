@@ -82,8 +82,8 @@ What ran with which code:
   Open MPI) and INSTALL.md. It ran on the RTX PRO 6000 (96 GB) with Intel MPI, PyTorch 2.11.0+cu130, CUDA 13.1, in a
   fresh environment (20 steps per size, one run per size, zero field): SevenNet-nano 6.0 ran 210,912 atoms with stock
   FlashTP and the generated kernels and **2,107,392** with LeChunk (10.0x; 10.2 against 10.8 µs/atom-step for stock at
-  210,912 atoms, 14.7 against 96.9 GB); SevenNet-0 ran 111,132 with stock and the generated kernels and at least
-  1,168,032 with LeChunk (11.5 against 14.9 µs/atom-step for stock at 96,000 atoms).
+  210,912 atoms, 14.7 against 96.9 GB); SevenNet-0 ran 111,132 with stock and the generated kernels and
+  1,500,000 with LeChunk (13.5x; out of memory at 1,591,812; 11.5 against 14.9 µs/atom-step for stock at 96,000 atoms).
 - **0.0.2** (20 Nov) changes only `examples/` and the docs (CHANGES.md); the FlashTP head and `lechunk/` are those of
   0.0.1, tested below. 0.0.1 was also installed from scratch by hand on two lab machines: a TITAN V (12 GB; PyTorch
   2.6.0+cu124, CUDA 12.6), where SevenNet-0 ran 12,000 atoms with stock FlashTP and at least 127,776 with LeChunk (20
