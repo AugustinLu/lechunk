@@ -75,10 +75,28 @@ its `mpa` head; SevenNet-nano 4.5 Å is SevenNet 0.13's pretrained nano model.
 | | SevenNet-0 | LeChunk 0.0.3's FlashTP | 111,132 | 1,500,000 | 13.5× (11.7-14.3) | 0.0.3 |
 | | SevenNet-nano 6.0 | LeChunk 0.0.3's FlashTP | 210,912 | 2,107,392 | 10.0× (8.9-10.5) | 0.0.3 |
 
-0.0.6 changes no kernel and no operator of 0.0.5. The speeds below come from an earlier version (`e07067e`, before
-0.0.1). On the 96 GB card at 20,736 atoms LeChunk took 40.0 µs per atom and step, against 78.3 for stock FlashTP and
-35.7 for the generated kernels without chunking. Energies, temperatures, pressures and volumes agree between the three at
-every size where all three ran (float32 rounding). Other models and GPUs: [VERSIONS.md](VERSIONS.md).
+Time per MD step in the same runs. Stock and LeChunk are compared at the largest size both ran (their ladders differ
+above it). One run of 20 steps per size: take differences of a few percent as noise.
+
+| GPU | model | compared at | stock: µs per atom-step (s per step) | LeChunk: µs per atom-step (s per step) | LeChunk at its largest: s per step (µs per atom-step) |
+|---|---|---|---|---|---|
+| RTX 4090 | SevenNet-omni | 2,592 atoms | 74.7 (0.19 s) | 43.1 (0.11 s) | 3.9 s at 69,984 atoms (56.0) |
+| | SevenNet-0 | 20,736 | 13.9 (0.29 s) | 11.8 (0.24 s) | 5.0 s at 357,492 (14.1) |
+| | SevenNet-nano 4.5 Å | 96,000 | 5.81 (0.56 s) | 6.30 (0.60 s) | 4.3 s at 658,464 (6.53) |
+| RTX PRO 5000 | SevenNet-omni | 6,144 | 95.3 (0.59 s) | 41.2 (0.25 s) | 7.2 s at 146,004 (49.6) |
+| | SevenNet-0 | 49,152 | 18.3 (0.90 s) | 11.8 (0.58 s) | 9.8 s at 768,000 (12.7) |
+| RTX PRO 6000 | SevenNet-omni | 20,736 | 78.3 (1.62 s) | 40.0 (0.83 s) | 13.1 s at 292,668 (44.8) |
+| | SevenNet-0 | 96,000 | 14.9 (1.43 s) | 11.5 (1.10 s) | 18.4 s at 1,500,000 (12.3) |
+| | SevenNet-nano 6.0 | 210,912 | 10.8 (2.27 s) | 10.2 (2.15 s) | 21.7 s at 2,107,392 (10.3) |
+
+- The gain over stock comes from the generated kernels. Recomputing in chunks costs 7-17% against the same kernels
+  without chunking, at the same size and in the same runs (not measured for SevenNet-nano 4.5 Å, whose LeChunk, older
+  than 0.0.1, was 8% slower than stock).
+- The cost per atom-step stays nearly flat up to the largest size, except where the card is almost full (RTX 4090,
+  SevenNet-omni: 56.0 at 69,984 atoms, 48.1 at 49,152).
+- 0.0.6 changes no kernel and no operator of 0.0.5. On the 96 GB card with SevenNet-omni, energies, temperatures,
+  pressures and volumes agree between stock, the generated kernels and LeChunk at every size where all three ran
+  (float32 rounding). Other models and GPUs: [VERSIONS.md](VERSIONS.md).
 
 ## Credits and licences
 
