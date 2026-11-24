@@ -22,7 +22,7 @@ What ran with which code:
   whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
   `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
   at `45db706`.
-- **0.0.6** (22 Nov; FlashTP head `92fc9ae`) applies the fixes of the audit of 0.0.5 (CHANGES.md). The kernels and the
+- **0.0.6** (23 Nov; FlashTP head `92fc9ae`) applies the fixes of the audit of 0.0.5 (CHANGES.md). The kernels and the
   operators are those of 0.0.5 (`codegen.py` is byte-identical), so the capacities and speeds of 0.0.5 stand.
   The zip was tested as sent on an RTX PRO 5000 (PyTorch 2.11.0+cu128, e3nn 0.6.0, Open MPI; 62 test steps,
   none failed) and on two RTX 2080 Ti (PyTorch 2.8.0+cu129, e3nn 0.5.7, Open MPI):
@@ -73,8 +73,8 @@ What ran with which code:
     127,776 atoms (two RTX 2080 Ti, 6.2x), 49,152 to 393,216 (two RTX 4090, 8.0x), 69,984 to 559,872 (three RTX 4090,
     8.0x). The parallel pair style needs much more memory per atom, so with LeChunk two GPUs hold only 1.0-1.1x the
     atoms of one.
-  0.0.5 has not run on Grace Hopper, or on more than three GPUs. The speeds quoted below and in README.md come from
-  earlier versions.
+  0.0.5 has not run on Grace Hopper, or on more than three GPUs. The speeds in the list below come from earlier
+  versions; README's rows marked 0.0.5 were timed with 0.0.5 (22 Nov).
 - **0.0.4** (20 Nov) changes only `examples/04_lammps_ladder.sh`: without `GPU=`, it keeps the GPU the scheduler
   assigned (`CUDA_VISIBLE_DEVICES`) instead of forcing GPU 0. Tested with stand-in tools
   only, which hid a bug: its memory sampler always reads GPU 0 (fixed in 0.0.5, CHANGES.md).
@@ -110,15 +110,15 @@ GPUs; MIG instances; MPI other than Open MPI and Intel MPI; other LAMMPS version
 
 - **Operators** (`flashtp/tests/test_codegen.py`, `test_streams.py`): 0 failures on the RTX PRO 6000 (220 checks at
   `45db706`) and on the TITAN V with the fallback tests (`0077682`, `e07067e`); comparisons with float64 e3nn within
-  5.4e-7.
+  5.4e-7 there, and within 1.1e-6 on an A100 80GB (0.0.5 benchmark).
 - **Models** (`lechunk/radial_chunk_check.py`): LeChunk against the same model without chunking, forces within
   7.6e-6 eV/Å (SevenNet-PM-S, 96 and 768 atoms), radial-weight gradients within 5.1e-7 relative; in a Python force
   call on the TITAN V, within 9.6e-6 eV/Å (PM-S) and 2.6e-6 eV/Å (SevenNet-0), with the fallback on and off.
 - **Training** (`lechunk/radial_chunk_train_check.py`): parameter gradients of an energy + force + stress loss within
   4.1e-15 relative of the unchunked model for one structure and 7.5e-15 for a batch of three (SevenNet-0, float64,
   CPU), within 6.6e-7 in float32 on a TITAN V.
-- **MD**: stock FlashTP and LeChunk agree in box, density, temperature, pressure and NVE drift within 1.3 combined
-  standard errors (3 seeds each, SevenNet-PM-S, ZrO2, A100); same thermo at equal size in the capacity runs.
+- **MD**: stock FlashTP and LeChunk agree in box, density, temperature, pressure and NVE drift within 1.4 combined
+  standard errors (largest 1.32, NVE mean temperature; 3 seeds each, SevenNet-PM-S, ZrO2, A100); same thermo at equal size in the capacity runs.
 - **Several GPUs** (`pair_style e3gnn/parallel`): LeChunk on up to 256 GH200; weak-scaling efficiency from 8 to 256
   GPUs 88.0% (stock FlashTP: 91.9%). The largest run there (168.6 million atoms) also used an optional pair-style
   patch (the edge embedding computed once) that is not part of this preview.

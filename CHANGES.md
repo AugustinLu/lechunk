@@ -364,6 +364,7 @@ No kernel and no operator changes: `codegen.py` is byte-identical to 0.0.5.
 - USAGE.md and INSTALL.md: paths quoted in every command; INSTALL's cache folder as in env.sh. USAGE.md: a complete parallel LAMMPS example, and distributed training (`-d`) from graphs built first. From raw structures SevenNet's ranks race on the graph cache (6 of 30 two-GPU starts failed, without LeChunk), and its Logger hides errors of ranks other than 0, so that the run hangs.
 - FlashTP reports itself as `0.1.0+lechunk0.0.6`. SevenNet's MIT notice is included (`LICENSE.SevenNet`). The folder is named after the version.
 - Docs after the tag (23 Nov): README's table of largest systems adds SevenNet-0 and SevenNet-nano; VERSIONS.md: SevenNet-0 on the RTX PRO 6000 with 0.0.3 ran 1,500,000 atoms (out of memory at 1,591,812), not "at least 1,168,032". README: a table of time per MD step (µs per atom-step and s per step), stock against LeChunk at the largest size both ran, and LeChunk at its largest. Both tables add SevenNet-PM-S and SevenNet-PM-M (RTX 4090; RTX PRO 6000 with a field).
+- Docs after an audit (24 Nov): README and VERSIONS date 0.0.6 to 23 Nov; VERSIONS.md: operators within 1.1e-6 of float64 e3nn on an A100 80GB, MD within 1.4 combined standard errors (largest 1.32), README's 0.0.5 rows timed with 0.0.5; INSTALL.md and README: `TORCH_CUDA_ARCH_LIST` as one value without `+PTX`; USAGE.md: mixed precision refused in training, `enable_cueq` and `enable_oeq` models untested.
 
 ### 0.0.5 (22 Nov): the open items of the audits of 20 Nov
 

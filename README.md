@@ -1,6 +1,6 @@
 # LeChunk 0.0.6
 
-Using chunks to reduce memory footprint in MLIPs. Preview, 22 Nov 2026 (0.0.1: 19 Nov).
+Using chunks to reduce memory footprint in MLIPs. Preview, 23 Nov 2026 (0.0.1: 19 Nov).
 
 LeChunk lets an equivariant SevenNet model run much larger systems on one GPU. It computes the radial network and the
 tensor product of each convolution one chunk of edges at a time, and recomputes them chunk by chunk in the backward
@@ -50,7 +50,7 @@ The steps in short; [INSTALL.md](INSTALL.md) has every command, in order, from t
    CUDA ([INSTALL.md](INSTALL.md) §1).
 2. This FlashTP, built for your GPU ([INSTALL.md](INSTALL.md) §2):
    `(cd flashtp && pip install -r requirements.txt && CUDA_ARCH_LIST="$(echo "$TORCH_CUDA_ARCH_LIST" | tr -d .)" pip install . --no-build-isolation)`
-   with `TORCH_CUDA_ARCH_LIST` set for your GPU (e.g. 8.9 for an RTX 4090; [INSTALL.md](INSTALL.md) §1).
+   with `TORCH_CUDA_ARCH_LIST` set for your GPU: one value without `+PTX` (e.g. 8.9 for an RTX 4090; [INSTALL.md](INSTALL.md) §1).
 3. Edit `examples/env.sh` (GPU architecture, LAMMPS path), `source examples/env.sh`, then check:
    `bash examples/01_unit_tests.sh` (operators against e3nn; ends with ALL TESTS PASSED) and
    `bash examples/02_model_check.sh` (SevenNet-0 with LeChunk against the same model unchunked; ends with CHECK passed).

@@ -35,7 +35,7 @@ export CPATH=$CONDA_PREFIX/targets/x86_64-linux/include LIBRARY_PATH=$CONDA_PREF
 Then set, in every shell that deploys or runs models (`examples/env.sh` holds all of these):
 
 ```bash
-export TORCH_CUDA_ARCH_LIST=8.9                     # your GPU: 7.0 V100/TITAN V, 8.0 A100, 8.9 RTX 4090, 9.0 H100/GH200, 12.0 RTX PRO Blackwell
+export TORCH_CUDA_ARCH_LIST=8.9                     # one value, no +PTX (the builds below need a plain number); your GPU: 7.0 V100/TITAN V, 8.0 A100, 8.9 RTX 4090, 9.0 H100/GH200, 12.0 RTX PRO Blackwell
 export TORCH_EXTENSIONS_DIR=$HOME/.cache/lechunk_ext/$(basename "${CONDA_PREFIX:-env}")_sm$(echo "$TORCH_CUDA_ARCH_LIST" | tr -d '.' | tr ';, ' '___')
                                                       # where the per-layer kernel libraries are built and kept;
                                                       # LAMMPS loads them from here, so keep it (not /tmp). One folder
