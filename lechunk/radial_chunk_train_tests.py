@@ -5,7 +5,11 @@
      not one of SevenNet's pointwise activations (here a row-coupling one);
   4. autocast (mixed precision) raises;
   5. converting again with another chunk size raises; with the same one it changes nothing;
-  6. a hook or an instance-level forward on the radial network is refused.
+  6. a hook or an instance-level forward on the radial network is refused;
+  7. (0.0.7, per-chunk slices) in float64, the same energies, forces, stress and parameter gradients as the unchunked
+     model (relative 1e-10) for a batch of three structures, one of them with an atom that has no neighbour: chunk
+     sizes 1 (one destination per chunk), 7, 100 and larger than the batch, and the same batch with its edges in a
+     shuffled order (not sorted by destination).
 usage: python radial_chunk_train_tests.py   (needs SevenNet on PYTHONPATH; exit status 1 on failure)"""
 import os
 import sys
@@ -132,5 +136,79 @@ for what in ('forward hook', 'forward override'):
         h.remove()
     else:
         del net.forward
+# 7. float64: chunked (slices) == unchunked, batch with an isolated atom, several chunk sizes, shuffled edges
+from torch_geometric.data import Batch
+from sevenn.model_build import build_E3_equivariant_model
+from sevenn.nn.node_embedding import OnehotEmbedding
+
+sd = {k: v.double() if v.is_floating_point() else v for k, v in model.state_dict().items()}
+torch.set_default_dtype(torch.float64)
+m64 = build_E3_equivariant_model(cfg); m64.load_state_dict(sd)
+
+
+def _onehot64(self, data):
+    inp = data[self.key_x]
+    embd = torch.nn.functional.one_hot(inp, self.num_classes).double()
+    data[self.key_output] = embd
+    if self.key_additional_output is not None:
+        data[self.key_additional_output] = embd
+    if self.key_save is not None:
+        data[self.key_save] = inp
+    return data
+
+
+OnehotEmbedding.forward = _onehot64
+m64.train(); m64.set_is_batch_data(True)
+p64 = [q for q in m64.parameters() if q.requires_grad]
+structs = []
+for i, rep in enumerate([(1, 1, 1), (2, 1, 1), (1, 1, 1)]):
+    a = at.repeat(rep); a.rattle(0.05, seed=10 + i)
+    if i == 2:   # an extra Zr far from the others: no neighbour within the cutoff
+        a = a.copy(); a.set_cell([30, 30, 30], scale_atoms=False); a.append('Zr'); a.positions[-1] = [20, 20, 20]
+    structs.append(graph(a))
+data0 = Batch.from_data_list(structs)
+for k in data0.keys():   # the graphs are built in float32: cast as radial_chunk_train_check.py does
+    if torch.is_tensor(data0[k]) and data0[k].is_floating_point():
+        data0[k] = data0[k].double()
+E = int(data0[KEY.EDGE_IDX].shape[1])
+
+
+def shuffled(d):
+    perm = torch.randperm(E, generator=torch.Generator().manual_seed(7))
+    d = d.clone()
+    for k in d.keys():
+        v = d[k]
+        if torch.is_tensor(v) and k == KEY.EDGE_IDX:
+            d[k] = v[:, perm]
+        elif torch.is_tensor(v) and v.dim() >= 1 and v.shape[0] == E and k != KEY.POS:
+            d[k] = v[perm]
+    return d
+
+
+def step64(d):
+    out = m64(d.clone())
+    loss = out[KEY.PRED_TOTAL_ENERGY].sum() + (out[KEY.PRED_FORCE] ** 2).sum() + (out[KEY.PRED_STRESS] ** 2).sum()
+    gs = torch.autograd.grad(loss, p64, allow_unused=True)
+    return [out[KEY.PRED_TOTAL_ENERGY].detach(), out[KEY.PRED_FORCE].detach(), out[KEY.PRED_STRESS].detach()], gs
+
+
+def rel(a, b):
+    return float((a - b).abs().max() / b.abs().max().clamp_min(1e-300))
+
+
+rct.revert(m64)
+ref, gref = step64(data0)
+for tag, chunk, d in [('chunk 1', 1, data0), ('chunk 7', 7, data0), ('chunk 100', 100, data0),
+                      (f'chunk > {E} edges', E + 5, data0), ('chunk 7, shuffled edges', 7, shuffled(data0))]:
+    rct.revert(m64); rct.convert(m64, chunk)
+    pred, gs = step64(d)
+    worst_out = max(rel(a, b) for a, b in zip(pred, ref))
+    undefined = sum((q is None) != (r is None) for q, r in zip(gs, gref))
+    worst_g = max(rel(q, r) for q, r in zip(gs, gref) if q is not None and r is not None)
+    good = worst_out < 1e-10 and worst_g < 1e-10 and undefined == 0
+    print(f'7. {tag:24} {E} edges: outputs {worst_out:.1e}, gradients {worst_g:.1e}, '
+          f'{undefined} defined in one only -> {"ok" if good else "FAILED"}')
+    ok &= good
+rct.revert(m64)
 print('TESTS', 'passed' if ok else 'FAILED')
 sys.exit(0 if ok else 1)

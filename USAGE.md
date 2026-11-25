@@ -114,7 +114,8 @@ Same arguments and outputs as `sevenn train`; every convolution is chunked over 
 force and stress losses, and checkpoints are ordinary SevenNet checkpoints. `LECHUNK_EDGES=0` trains without chunking
 for comparison. One process per GPU, serial models only; mixed precision is refused. Models built with `enable_cueq` or `enable_oeq`
 are converted but have not been tested. A chunked step costs more than an unchunked one where both
-fit (1.5-2.0× per step in the tests).
+fit (1.4-2.0× per step on an RTX 4090 with the generated kernels); since 0.0.7 its cost per atom no longer grows with
+the batch (each chunk handles only its own atoms; edges need not be sorted).
 
 Several GPUs (`sevenn train -d`): **build the graphs before starting**, with the model's cutoff (5.0 here), and give
 the built file as `load_trainset_path` in the input.

@@ -22,6 +22,21 @@ What ran with which code:
   whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
   `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
   at `45db706`.
+- **0.0.7** (25 Nov; FlashTP head `92fc9ae`, as 0.0.6) changes only `lechunk/radial_chunk_train.py`, the training
+  path: each chunk now works on its own atoms (its block of destination atoms and the sources its edges read) instead
+  of node arrays of the whole batch, and chunks are cut between destinations (edges are sorted by destination first if
+  they are not). The three passes (forward, first backward, double backward) and the conversion checks are those of
+  0.0.6. Checked:
+  - `radial_chunk_train_tests.py`, with new float64 tests (a batch of three structures, one with an atom that has no
+    neighbour; chunks of 1, 7, 100 edges and one larger than the batch; edges in shuffled order): outputs and
+    parameter gradients equal the unchunked model's to 1e-15 relative, on the CPU with e3nn 0.5.5 (SevenNet 0.13.0)
+    and e3nn 0.6.0 (SevenNet-Polar);
+  - `radial_chunk_train_check.py --double` (one structure; a batch of three): passed, as for 0.0.6;
+  - on a TITAN V (generated kernels, float32): `radial_chunk_train_check.py` on 768 atoms and on a batch of six,
+    passed; training-batch ladders of 0.0.6 and 0.0.7 (README);
+  - on an RTX 4090: the training-batch ladder of 0.0.7, same build and protocol as 0.0.6's (README).
+  0.0.7 has not run the examples or LAMMPS (unchanged since 0.0.6), on an A100, PRO 5000 or Grace Hopper, or in
+  distributed training.
 - **0.0.6** (23 Nov; FlashTP head `92fc9ae`) applies the fixes of the audit of 0.0.5 (CHANGES.md). The kernels and the
   operators are those of 0.0.5 (`codegen.py` is byte-identical), so the capacities and speeds of 0.0.5 stand.
   The zip was tested as sent on an RTX PRO 5000 (PyTorch 2.11.0+cu128, e3nn 0.6.0, Open MPI; 62 test steps,

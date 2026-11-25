@@ -3,7 +3,7 @@
 The inference operators (radial_chunk_patch.py, flashtp_gen::radial_tp / radial_mlp_tp) refuse second derivatives,
 so training kept the per-edge radial weights (edges x P floats) and the radial network's activations for the whole
 system. Here each convolution is an autograd Function pair that never keeps them:
-  forward          output = sum over chunks of edges of conv(x, filter_c, weight_nn(basis_c)), computed without a graph;
+  forward          output = the chunks' convolutions conv(x, filter_c, weight_nn(basis_c)), computed without a graph;
                    saved: x, filter, basis and the radial network's parameters (all alive anyway);
   first backward   (forces and stress; also the energy loss) a second Function: each chunk is recomputed with a local
                    graph, differentiated, and the graph freed; saved: the same inputs and dL/d(output);
@@ -12,6 +12,13 @@ system. Here each convolution is an autograd Function pair that never keeps them
 Peak memory per convolution is then one chunk's weights and activations (plus their graph), not the whole system's.
 The cost: the convolution and the radial network run once in the forward, twice in the first backward pass (forward
 of the chunk + its backward) and three times in the double backward.
+
+Since 0.0.7 each chunk works on its own nodes only (0.0.6 gave every chunk node arrays of the whole system, so the
+work per chunk grew with the system and the step time per atom with the batch): the edges are taken in order of
+destination (sorted once if they are not), chunk boundaries fall between two destinations so that a chunk owns a
+contiguous block of destination atoms, and the chunk's local nodes are that block and the sources its edges read,
+renumbered. Its convolution runs on the gathered features of these nodes; its output rows are written into the
+block's rows of the result, and its gradient with respect to the node features is added at its nodes.
 
 Any backend whose convolution is differentiable twice works, because each chunk calls the module's own submodules:
 e3nn (IrrepsConvolution: TensorProduct on gathered edges + scatter) or the fused path
@@ -23,8 +30,7 @@ Serial models only (no ghost atoms). Python only (not TorchScript): deploy with 
 Refused at conversion: trainable parameters inside the convolution, a radial network that is not e3nn's
 FullyConnectedNet of plain layers with one of SevenNet's pointwise activations, or has buffers, parallel models,
 chunk <= 0, hooks or an instance-level forward on the convolution, its radial network or its tensor
-product. Autocast (mixed precision) raises. Third derivatives raise. Edge indices go through
-save_for_backward, so changing them in place between passes raises PyTorch's version error.
+product. Autocast (mixed precision) raises. Third derivatives raise.
 """
 # The convolution forward below is adapted from SevenNet (sevenn/nn/convolution.py), Copyright (c) 2024 Yutack
 # Park, MIT licence: see LICENSE.SevenNet. The rest is LeChunk, MIT licence: see LICENSE.
@@ -39,67 +45,101 @@ from sevenn.nn.convolution import IrrepsConvolution, IrrepsScatterGatterFusedCon
 from radial_chunk_patch import refuse_hooks
 
 
-def _chunk_out(mod, names, x, filt, basis, params, src, dst):
-    """One chunk's contribution to the convolution output (rows = all nodes), with the module's own submodules."""
+class _Chunk:
+    """One chunk: edge range [a, b), destination block [d0, d1], its local nodes (sorted global indices), the block's
+    first row among them (p0) and the local source / destination indices of its edges."""
+    __slots__ = ('a', 'b', 'd0', 'd1', 'nodes', 'p0', 'src', 'dst')
+
+    def __init__(self, a, b, d0, d1, nodes, p0, src, dst):
+        self.a, self.b, self.d0, self.d1, self.nodes, self.p0, self.src, self.dst = a, b, d0, d1, nodes, p0, src, dst
+
+
+def _plan(src, dst, chunk):
+    """Chunks of about `chunk` edges, cut between destinations (dst sorted ascending); local indices of each chunk."""
+    E = int(src.shape[0])
+    with torch.no_grad():
+        if E <= chunk:
+            cuts = [0, E]
+        else:
+            tgt = torch.arange(chunk, E, chunk, device=dst.device)
+            nxt = torch.searchsorted(dst, dst[tgt - 1], right=True)      # first edge of the next destination
+            cuts = sorted({0, E, *[int(v) for v in nxt.tolist() if 0 < int(v) < E]})
+        starts = torch.tensor(cuts[:-1], device=dst.device, dtype=torch.long)
+        ends = torch.tensor(cuts[1:], device=dst.device, dtype=torch.long)
+        d0s, d1s = dst[starts].tolist(), dst[ends - 1].tolist()
+        chunks = []
+        for a, b, d0, d1 in zip(cuts[:-1], cuts[1:], d0s, d1s):
+            block = torch.arange(d0, d1 + 1, device=dst.device, dtype=dst.dtype)
+            nodes = torch.unique(torch.cat([block, src[a:b]]))           # sorted; holds the block contiguously
+            p0 = int(torch.searchsorted(nodes, block[:1]).item())
+            chunks.append(_Chunk(a, b, d0, d1, nodes, p0, torch.searchsorted(nodes, src[a:b]),
+                                 torch.searchsorted(nodes, dst[a:b])))
+    return chunks
+
+
+def _chunk_out(mod, names, x_loc, filt, basis, params, c):
+    """One chunk's convolution on its local nodes (rows = the chunk's nodes), with the module's own submodules."""
     w = functional_call(mod.weight_nn, dict(zip(names, params)), (basis,))
     if mod._fused:
-        return mod.convolution(x, filt, w, src.to(torch.int32), dst.to(torch.int32))
-    msg = mod.convolution(x[src], filt, w)
-    return torch.zeros(x.shape[0], msg.shape[1], dtype=msg.dtype, device=msg.device).index_add(0, dst, msg)
-
-
-def _ranges(E, chunk):
-    return [(a, min(a + chunk, E)) for a in range(0, E, chunk)]
+        return mod.convolution(x_loc, filt, w, c.src.to(torch.int32), c.dst.to(torch.int32))
+    msg = mod.convolution(x_loc[c.src], filt, w)
+    return torch.zeros(x_loc.shape[0], msg.shape[1], dtype=msg.dtype, device=msg.device).index_add(0, c.dst, msg)
 
 
 def _leaf(t):
     return t.detach().requires_grad_(True)
 
 
+def _rows(c):
+    return slice(c.p0, c.p0 + c.d1 - c.d0 + 1)
+
+
 class _Fwd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, mod, names, src, dst, chunk, x, filt, basis, *params):
-        out = None
+    def forward(ctx, mod, names, chunks, out_dim, src, dst, x, filt, basis, *params):
+        out = x.new_zeros(x.shape[0], out_dim)
         with torch.no_grad():
-            for a, b in _ranges(src.shape[0], chunk):
-                o = _chunk_out(mod, names, x, filt[a:b], basis[a:b], params, src[a:b], dst[a:b])
-                out = o if out is None else out.add_(o)
-        ctx.mod, ctx.names, ctx.chunk = mod, names, chunk
+            for c in chunks:
+                o = _chunk_out(mod, names, x[c.nodes], filt[c.a:c.b], basis[c.a:c.b], params, c)
+                out[c.d0:c.d1 + 1] = o[_rows(c)]
+        ctx.mod, ctx.names, ctx.chunks = mod, names, chunks
         ctx.save_for_backward(src, dst, x, filt, basis, *params)   # indices too: in-place changes raise
         return out
 
     @staticmethod
     def backward(ctx, gout):
         src, dst, x, filt, basis, *params = ctx.saved_tensors
-        grads = _Bwd.apply(ctx.mod, ctx.names, src, dst, ctx.chunk, gout, x, filt, basis, *params)
-        return (None, None, None, None, None) + tuple(grads)
+        grads = _Bwd.apply(ctx.mod, ctx.names, ctx.chunks, src, dst, gout, x, filt, basis, *params)
+        return (None, None, None, None, None, None) + tuple(grads)
 
 
 class _Bwd(torch.autograd.Function):
     """First derivatives of _Fwd's output (given dL/dout) with respect to x, filter, basis and the parameters."""
 
     @staticmethod
-    def forward(ctx, mod, names, src, dst, chunk, gout, x, filt, basis, *params):
+    def forward(ctx, mod, names, chunks, src, dst, gout, x, filt, basis, *params):
         gx = torch.zeros_like(x)
         gf = torch.zeros_like(filt)
         gb = torch.zeros_like(basis)
         gp = [torch.zeros_like(p) for p in params]
-        for a, b in _ranges(src.shape[0], chunk):
+        for c in chunks:
             with torch.enable_grad():
-                xl, fl, bl = _leaf(x), _leaf(filt[a:b]), _leaf(basis[a:b])
+                xl, fl, bl = _leaf(x[c.nodes]), _leaf(filt[c.a:c.b]), _leaf(basis[c.a:c.b])
                 pl = [_leaf(p) for p in params]
-                o = _chunk_out(mod, names, xl, fl, bl, pl, src[a:b], dst[a:b])
-                g = torch.autograd.grad(o, [xl, fl, bl, *pl], gout, allow_unused=True)
+                o = _chunk_out(mod, names, xl, fl, bl, pl, c)
+                go = torch.zeros_like(o)
+                go[_rows(c)] = gout[c.d0:c.d1 + 1]
+                g = torch.autograd.grad(o, [xl, fl, bl, *pl], go, allow_unused=True)
             if g[0] is not None:
-                gx.add_(g[0])
+                gx.index_add_(0, c.nodes, g[0])
             if g[1] is not None:
-                gf[a:b] = g[1]
+                gf[c.a:c.b] = g[1]
             if g[2] is not None:
-                gb[a:b] = g[2]
+                gb[c.a:c.b] = g[2]
             for acc, q in zip(gp, g[3:]):
                 if q is not None:
                     acc.add_(q)
-        ctx.mod, ctx.names, ctx.chunk = mod, names, chunk
+        ctx.mod, ctx.names, ctx.chunks = mod, names, chunks
         ctx.save_for_backward(src, dst, gout, x, filt, basis, *params)
         return (gx, gf, gb, *gp)
 
@@ -114,15 +154,19 @@ class _Bwd(torch.autograd.Function):
         df = torch.zeros_like(filt)
         db = torch.zeros_like(basis)
         dp = [torch.zeros_like(p) for p in params]
-        for a, b in _ranges(src.shape[0], ctx.chunk):
-            incoming = [ggx, None if ggf is None else ggf[a:b], None if ggb is None else ggb[a:b], *ggp]
+        for c in ctx.chunks:
+            incoming = [None if ggx is None else ggx[c.nodes], None if ggf is None else ggf[c.a:c.b],
+                        None if ggb is None else ggb[c.a:c.b], *ggp]
             if all(t is None for t in incoming):
                 continue
             with torch.enable_grad():
-                gl, xl, fl, bl = _leaf(gout), _leaf(x), _leaf(filt[a:b]), _leaf(basis[a:b])
+                xl, fl, bl = _leaf(x[c.nodes]), _leaf(filt[c.a:c.b]), _leaf(basis[c.a:c.b])
                 pl = [_leaf(p) for p in params]
                 ins = [xl, fl, bl, *pl]
-                o = _chunk_out(mod, names, xl, fl, bl, pl, src[a:b], dst[a:b])
+                o = _chunk_out(mod, names, xl, fl, bl, pl, c)
+                go = torch.zeros(o.shape, dtype=o.dtype, device=o.device)
+                go[_rows(c)] = gout[c.d0:c.d1 + 1]
+                gl = _leaf(go)
                 g = torch.autograd.grad(o, ins, gl, create_graph=True, allow_unused=True)
                 outs, gos = [], []
                 for gi, ti in zip(g, incoming):
@@ -132,13 +176,13 @@ class _Bwd(torch.autograd.Function):
                     continue
                 h = torch.autograd.grad(outs, [gl, *ins], gos, allow_unused=True)
             if h[0] is not None:
-                d_gout.add_(h[0])
+                d_gout[c.d0:c.d1 + 1] += h[0][_rows(c)]
             if h[1] is not None:
-                dx.add_(h[1])
+                dx.index_add_(0, c.nodes, h[1])
             if h[2] is not None:
-                df[a:b] += h[2]
+                df[c.a:c.b] += h[2]
             if h[3] is not None:
-                db[a:b] += h[3]
+                db[c.a:c.b] += h[3]
             for acc, q in zip(dp, h[4:]):
                 if q is not None:
                     acc.add_(q)
@@ -173,7 +217,11 @@ class _ChunkedTrainMixin:
             out = x.new_zeros(x.shape[0], self._chunk_out_dim)
             out = out + (x.sum() + filt.sum() + basis.sum() + sum(p.sum() for p in params)) * 0
         else:
-            out = _Fwd.apply(self, names, edge_src, edge_dst, self.train_chunk, x, filt, basis, *params)
+            if edge_dst.numel() > 1 and not bool(torch.all(edge_dst[1:] >= edge_dst[:-1])):
+                order = torch.argsort(edge_dst, stable=True)   # autograd maps the gradients of filt and basis back
+                edge_src, edge_dst, filt, basis = edge_src[order], edge_dst[order], filt[order], basis[order]
+            chunks = _plan(edge_src, edge_dst, self.train_chunk)
+            out = _Fwd.apply(self, names, chunks, self._chunk_out_dim, edge_src, edge_dst, x, filt, basis, *params)
         data[self.key_x] = out.div(self.denominator)
         return data
 

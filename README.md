@@ -1,13 +1,13 @@
-# LeChunk 0.0.6
+# LeChunk 0.0.7
 
-Using chunks to reduce memory footprint in MLIPs. Preview, 23 Nov 2026 (0.0.1: 19 Nov).
+Using chunks to reduce memory footprint in MLIPs. Preview, 25 Nov 2026 (0.0.1: 19 Nov).
 
 LeChunk lets an equivariant SevenNet model run much larger systems on one GPU. It computes the radial network and the
 tensor product of each convolution one chunk of edges at a time, and recomputes them chunk by chunk in the backward
 pass (forces, stress) instead of keeping per-edge weights and activations for the whole system. It is built on
 FlashTP, with per-layer generated CUDA kernels, and plugs into an unmodified SevenNet.
 
-This is a **preview for testing** (version 0.0.6): not released publicly. Please check with the author before passing
+This is a **preview for testing** (version 0.0.7): not released publicly. Please check with the author before passing
 it on.
 
 ## Do I need SevenNet's source code?
@@ -39,7 +39,7 @@ have not been tested; `lechunk/radial_chunk_patch.py` refuses a model it does no
 | `examples/` | step-by-step scripts: tests, a model-level check, deployments, a LAMMPS size ladder, a result comparison |
 | `LICENSE` | MIT licence of the LeChunk scripts (FlashTP keeps its own, `flashtp/LICENSE`) |
 | `LICENSE.SevenNet` | SevenNet's MIT notice: two LeChunk scripts adapt its convolution's forward |
-| `VERSION` | 0.0.6 |
+| `VERSION` | 0.0.7 |
 | `MANIFEST.txt` | sha256 of every file, and the commits they come from |
 
 ## Quick start (one NVIDIA GPU)
@@ -104,9 +104,31 @@ compared size): take differences of a few percent as noise.
   SevenNet-nano 4.5 Å, whose LeChunk, older than 0.0.1, was 8% slower than stock).
 - The cost per atom-step stays nearly flat up to the largest size, except where the card is almost full (RTX 4090,
   SevenNet-omni: 56.0 at 69,984 atoms, 48.1 at 49,152).
-- 0.0.6 changes no kernel and no operator of 0.0.5. On the 96 GB card with SevenNet-omni, energies, temperatures,
+- 0.0.7 changes only the training script (below); 0.0.6 changed no kernel and no operator of 0.0.5. On the 96 GB card with SevenNet-omni, energies, temperatures,
   pressures and volumes agree between stock, the generated kernels and LeChunk at every size where all three ran
   (float32 rounding). Other models and GPUs: [VERSIONS.md](VERSIONS.md).
+
+### Training (0.0.7)
+
+One training step (energy, force and stress losses, Adam update; Python, random labels), largest batch that ran, with
+the time per atom there; SevenNet-0 with 96-atom structures, SevenNet-l3i5 with 96-atom structures (the same ZrO2 cell
+repeated); one GPU, 32,768 edges per chunk.
+
+| GPU | model | stock FlashTP | LeChunk 0.0.6 | LeChunk 0.0.7 |
+|---|---|---|---|---|
+| RTX 4090 (24 GB) | SevenNet-0 | 9,216 atoms (38.2 µs/atom) | 86,016 (109.2) | **98,304 (41.4)** |
+| | SevenNet-l3i5 | 6,144 (81.2) | 43,008 (144.4) | **49,152 (70.1)** |
+| TITAN V (12 GB) | SevenNet-0 | | 43,008 (149.9) | **49,152 (101.7)** |
+| | SevenNet-l3i5 | | 21,504 (215.2) | **24,576 (163.5)** |
+
+- In 0.0.6 every chunk handled node arrays of the whole batch, so a step's time per atom grew with the batch. In 0.0.7
+  a chunk handles only its own atoms: the time per atom stays flat (RTX 4090, SevenNet-0 with 96-atom structures:
+  40.4-41.4 µs/atom from 6,144 to 98,304 atoms; 0.0.6: 44.7 at 6,144 to 109.2 at 86,016), and the largest batch is 14%
+  larger.
+- Where both fit, a chunked step costs 1.4-2.0× a step with the same kernels unchunked (RTX 4090, 768-6,144 atoms);
+  at 6,144 atoms it is 1.05-1.09× (SevenNet-0, 12- to 768-atom structures) and 0.85× (SevenNet-l3i5) a step with
+  stock FlashTP's kernels.
+- Gradients equal the unchunked model's (float64 on the CPU: 1e-15 relative; float32 on the GPU: within rounding).
 
 ## Credits and licences
 
