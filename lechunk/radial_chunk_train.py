@@ -15,10 +15,12 @@ of the chunk + its backward) and three times in the double backward.
 
 Since 0.0.7 each chunk works on its own nodes only (0.0.6 gave every chunk node arrays of the whole system, so the
 work per chunk grew with the system and the step time per atom with the batch): the edges are taken in order of
-destination (sorted once if they are not), chunk boundaries fall between two destinations so that a chunk owns a
-contiguous block of destination atoms, and the chunk's local nodes are that block and the sources its edges read,
-renumbered. Its convolution runs on the gathered features of these nodes; its output rows are written into the
-block's rows of the result, and its gradient with respect to the node features is added at its nodes.
+destination (sorted once if they are not), so that a chunk's destinations form a contiguous block of atoms, and the
+chunk's local nodes are that block and the sources its edges read,
+renumbered. Its convolution runs on the gathered features of these nodes; its output rows are added into the
+block's rows of the result, and its gradient with respect to the node features is added at its nodes. Chunks hold at
+most `chunk` edges, as in 0.0.6: a destination whose edges straddle a boundary appears in two chunks, whose outputs
+both add into its row.
 
 Any backend whose convolution is differentiable twice works, because each chunk calls the module's own submodules:
 e3nn (IrrepsConvolution: TensorProduct on gathered edges + scatter) or the fused path
@@ -55,15 +57,11 @@ class _Chunk:
 
 
 def _plan(src, dst, chunk):
-    """Chunks of about `chunk` edges, cut between destinations (dst sorted ascending); local indices of each chunk."""
+    """Chunks of at most `chunk` edges (dst sorted ascending, so each chunk's destinations are the block [d0, d1]; a
+    destination may continue in the next chunk); local indices of each chunk."""
     E = int(src.shape[0])
     with torch.no_grad():
-        if E <= chunk:
-            cuts = [0, E]
-        else:
-            tgt = torch.arange(chunk, E, chunk, device=dst.device)
-            nxt = torch.searchsorted(dst, dst[tgt - 1], right=True)      # first edge of the next destination
-            cuts = sorted({0, E, *[int(v) for v in nxt.tolist() if 0 < int(v) < E]})
+        cuts = list(range(0, E, chunk)) + [E]
         starts = torch.tensor(cuts[:-1], device=dst.device, dtype=torch.long)
         ends = torch.tensor(cuts[1:], device=dst.device, dtype=torch.long)
         d0s, d1s = dst[starts].tolist(), dst[ends - 1].tolist()
@@ -71,9 +69,12 @@ def _plan(src, dst, chunk):
         for a, b, d0, d1 in zip(cuts[:-1], cuts[1:], d0s, d1s):
             block = torch.arange(d0, d1 + 1, device=dst.device, dtype=dst.dtype)
             nodes = torch.unique(torch.cat([block, src[a:b]]))           # sorted; holds the block contiguously
-            p0 = int(torch.searchsorted(nodes, block[:1]).item())
-            chunks.append(_Chunk(a, b, d0, d1, nodes, p0, torch.searchsorted(nodes, src[a:b]),
+            chunks.append(_Chunk(a, b, d0, d1, nodes, None, torch.searchsorted(nodes, src[a:b]),
                                  torch.searchsorted(nodes, dst[a:b])))
+        if chunks:   # row of each block's first atom among the chunk's nodes, with one host read for all chunks
+            p0s = torch.stack([torch.searchsorted(c.nodes, c.nodes.new_tensor([c.d0]))[0] for c in chunks]).tolist()
+            for c, p0 in zip(chunks, p0s):
+                c.p0 = int(p0)
     return chunks
 
 
@@ -96,28 +97,28 @@ def _rows(c):
 
 class _Fwd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, mod, names, chunks, out_dim, src, dst, x, filt, basis, *params):
+    def forward(ctx, mod, names, chunks, out_dim, x, filt, basis, *params):
         out = x.new_zeros(x.shape[0], out_dim)
         with torch.no_grad():
             for c in chunks:
                 o = _chunk_out(mod, names, x[c.nodes], filt[c.a:c.b], basis[c.a:c.b], params, c)
-                out[c.d0:c.d1 + 1] = o[_rows(c)]
+                out[c.d0:c.d1 + 1] += o[_rows(c)]   # a destination split across two chunks gets both parts
         ctx.mod, ctx.names, ctx.chunks = mod, names, chunks
-        ctx.save_for_backward(src, dst, x, filt, basis, *params)   # indices too: in-place changes raise
+        ctx.save_for_backward(x, filt, basis, *params)
         return out
 
     @staticmethod
     def backward(ctx, gout):
-        src, dst, x, filt, basis, *params = ctx.saved_tensors
-        grads = _Bwd.apply(ctx.mod, ctx.names, ctx.chunks, src, dst, gout, x, filt, basis, *params)
-        return (None, None, None, None, None, None) + tuple(grads)
+        x, filt, basis, *params = ctx.saved_tensors
+        grads = _Bwd.apply(ctx.mod, ctx.names, ctx.chunks, gout, x, filt, basis, *params)
+        return (None, None, None, None) + tuple(grads)
 
 
 class _Bwd(torch.autograd.Function):
     """First derivatives of _Fwd's output (given dL/dout) with respect to x, filter, basis and the parameters."""
 
     @staticmethod
-    def forward(ctx, mod, names, chunks, src, dst, gout, x, filt, basis, *params):
+    def forward(ctx, mod, names, chunks, gout, x, filt, basis, *params):
         gx = torch.zeros_like(x)
         gf = torch.zeros_like(filt)
         gb = torch.zeros_like(basis)
@@ -140,14 +141,14 @@ class _Bwd(torch.autograd.Function):
                 if q is not None:
                     acc.add_(q)
         ctx.mod, ctx.names, ctx.chunks = mod, names, chunks
-        ctx.save_for_backward(src, dst, gout, x, filt, basis, *params)
+        ctx.save_for_backward(gout, x, filt, basis, *params)
         return (gx, gf, gb, *gp)
 
     @staticmethod
     def backward(ctx, ggx, ggf, ggb, *ggp):
         if torch.is_grad_enabled():   # called with create_graph=True: a third derivative was requested
             raise RuntimeError('radial_chunk_train: derivatives beyond the second are not implemented')
-        src, dst, gout, x, filt, basis, *params = ctx.saved_tensors
+        gout, x, filt, basis, *params = ctx.saved_tensors
         mod, names = ctx.mod, ctx.names
         d_gout = torch.zeros_like(gout)
         dx = torch.zeros_like(x)
@@ -186,7 +187,7 @@ class _Bwd(torch.autograd.Function):
             for acc, q in zip(dp, h[4:]):
                 if q is not None:
                     acc.add_(q)
-        return (None, None, None, None, None, d_gout, dx, df, db, *dp)
+        return (None, None, None, d_gout, dx, df, db, *dp)
 
 
 def _autocast_on() -> bool:
@@ -221,7 +222,7 @@ class _ChunkedTrainMixin:
                 order = torch.argsort(edge_dst, stable=True)   # autograd maps the gradients of filt and basis back
                 edge_src, edge_dst, filt, basis = edge_src[order], edge_dst[order], filt[order], basis[order]
             chunks = _plan(edge_src, edge_dst, self.train_chunk)
-            out = _Fwd.apply(self, names, chunks, self._chunk_out_dim, edge_src, edge_dst, x, filt, basis, *params)
+            out = _Fwd.apply(self, names, chunks, self._chunk_out_dim, x, filt, basis, *params)
         data[self.key_x] = out.div(self.denominator)
         return data
 

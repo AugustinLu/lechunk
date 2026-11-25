@@ -104,31 +104,57 @@ compared size): take differences of a few percent as noise.
   SevenNet-nano 4.5 Å, whose LeChunk, older than 0.0.1, was 8% slower than stock).
 - The cost per atom-step stays nearly flat up to the largest size, except where the card is almost full (RTX 4090,
   SevenNet-omni: 56.0 at 69,984 atoms, 48.1 at 49,152).
-- 0.0.7 changes only the training script (below); 0.0.6 changed no kernel and no operator of 0.0.5. On the 96 GB card with SevenNet-omni, energies, temperatures,
+- 0.0.7 changes only the training script, its tests and the docs (below); 0.0.6 changed no kernel and no operator of 0.0.5. On the 96 GB card with SevenNet-omni, energies, temperatures,
   pressures and volumes agree between stock, the generated kernels and LeChunk at every size where all three ran
   (float32 rounding). Other models and GPUs: [VERSIONS.md](VERSIONS.md).
 
 ### Training (0.0.7)
 
 One training step (energy, force and stress losses, Adam update; Python, random labels), largest batch that ran, with
-the time per atom there; SevenNet-0 with 96-atom structures, SevenNet-l3i5 with 96-atom structures (the same ZrO2 cell
-repeated); one GPU, 32,768 edges per chunk.
+the time per atom there in µs; SevenNet-0 and SevenNet-l3i5 with 96-atom structures (the same ZrO2 cell repeated); one
+GPU, 32,768 edges per chunk, generated kernels. Batches double, then two bisections: the true limit lies between the
+largest batch that ran and the first that failed. 0.0.6 and 0.0.7 ran in the same job on each machine (on the RTX 4090
+of the first row, 0.0.6 in an earlier job with the same build and protocol).
 
-| GPU | model | stock FlashTP | LeChunk 0.0.6 | LeChunk 0.0.7 |
-|---|---|---|---|---|
-| RTX 4090 (24 GB) | SevenNet-0 | 9,216 atoms (38.2 µs/atom) | 86,016 (109.2) | **98,304 (41.4)** |
-| | SevenNet-l3i5 | 6,144 (81.2) | 43,008 (144.4) | **49,152 (70.1)** |
-| TITAN V (12 GB) | SevenNet-0 | | 43,008 (149.9) | **49,152 (101.7)** |
-| | SevenNet-l3i5 | | 21,504 (215.2) | **24,576 (163.5)** |
+| GPU | model | stock FlashTP | LeChunk 0.0.6 | LeChunk 0.0.7 | 0.0.7 time per atom |
+|---|---|---|---|---|---|
+| RTX 4090 (24 GB) | SevenNet-0 | 9,216 atoms (38.2) | 86,016 (109.2) | **98,304 (41.4)** | 0.38× |
+| | SevenNet-l3i5 | 6,144 (81.2) | 43,008 (144.4) | **49,152 (70.1)** | 0.49× |
+| RTX 4090, second machine | SevenNet-0 | | 86,016 (109.2) | **98,304 (41.1)** | 0.38× |
+| | SevenNet-l3i5 | | 43,008 (144.1) | **49,152 (69.8)** | 0.48× |
+| A100 PCIe (80 GB) | SevenNet-0 | | 294,912 (176.8) | **344,064 (53.2)** | 0.30× |
+| | SevenNet-l3i5 | | 147,456 (224.6) | **196,608 (91.7)** | 0.41× |
+| RTX PRO 5000 (48 GB) | SevenNet-0 | | 172,032 (151.7) | **196,608 (42.7)** | 0.28× |
+| | SevenNet-l3i5 | | 98,304 (206.7) | **98,304 (70.4)** | 0.34× |
+| RTX 4080 SUPER (16 GB) | SevenNet-0 | | 49,152 (105.9) | **61,440 (53.5)** | 0.51× |
+| | SevenNet-l3i5 | | 30,720 (168.0) | **36,864 (92.9)** | 0.55× |
+| RTX 3090 (24 GB) | SevenNet-0 | | 86,016 (141.3) | **98,304 (70.2)** | 0.50× |
+| | SevenNet-l3i5 | | 43,008 (191.9) | **49,152 (115.5)** | 0.60× |
+| TITAN V (12 GB) | SevenNet-0 | | 43,008 (149.9) | **49,152 (101.7)** | 0.68× |
+| | SevenNet-l3i5 | | 21,504 (215.2) | **24,576 (163.5)** | 0.76× |
+| RTX 2080 Ti (11 GB) | SevenNet-0 | | 36,864 (160.5) | **43,008 (115.1)** | 0.72× |
+| | SevenNet-l3i5 | | 18,432 (227.8) | **21,504 (182.2)** | 0.80× |
+
+The last column is 0.0.7's time per atom at its largest batch over 0.0.6's at its own. These ladders ran the 0.0.7
+candidate whose chunks were cut between two destinations; the released 0.0.7 cuts them every 32,768 edges as 0.0.6
+did (a finding of the audit of 0.0.7; CHANGES.md). After that change, the TITAN V ladders ran again: the same largest
+batches (49,152 and 24,576 atoms; first failures 61,440 and 30,720), the same peak memory within 1 MiB at every size,
+and the same time per atom at the largest batches (101.8 and 163.6 µs).
 
 - In 0.0.6 every chunk handled node arrays of the whole batch, so a step's time per atom grew with the batch. In 0.0.7
-  a chunk handles only its own atoms: the time per atom stays flat (RTX 4090, SevenNet-0 with 96-atom structures:
-  40.4-41.4 µs/atom from 6,144 to 98,304 atoms; 0.0.6: 44.7 at 6,144 to 109.2 at 86,016), and the largest batch is 14%
-  larger.
-- Where both fit, a chunked step costs 1.4-2.0× a step with the same kernels unchunked (RTX 4090, 768-6,144 atoms);
-  at 6,144 atoms it is 1.05-1.09× (SevenNet-0, 12- to 768-atom structures) and 0.85× (SevenNet-l3i5) a step with
-  stock FlashTP's kernels.
-- Gradients equal the unchunked model's (float64 on the CPU: 1e-15 relative; float32 on the GPU: within rounding).
+  a chunk handles only its own atoms. Measured on the RTX 4090 (SevenNet-0, 96-atom structures), the time per atom
+  stays at 40.4-41.4 µs from 6,144 to 98,304 atoms (0.0.6: 44.7 at 6,144, 109.2 at 86,016). 0.0.7 ran 98,304 atoms
+  where 0.0.6 failed (0.0.6's largest: 86,016); on every GPU the largest batch of 0.0.7 is that of 0.0.6 or larger.
+- Up to 768 atoms (one chunk), peak memory is 0.5-2.4% higher than 0.0.6's; from 3,072 atoms it is lower (by 11-16%
+  at 24,576 atoms) (RTX 4090).
+- Where both fit, a chunked step costs 1.4-2.0× a step with the same kernels unchunked (RTX 4090, SevenNet-0 and
+  SevenNet-l3i5, 768-6,144 atoms); at 6,144 atoms it is 1.05-1.09× (SevenNet-0, 12- to 768-atom structures) and 0.85×
+  (SevenNet-l3i5) a step with stock FlashTP's kernels.
+- Exactness, as tested: in float64 on the CPU (e3nn path), energies, forces, stress and parameter gradients of
+  SevenNet-0 equal the unchunked model's to at most 6e-15 relative, with chunks of 1 to all edges, destinations split
+  across chunks, atoms and structures without edges, and shuffled edges. In float32 on the GPU (TITAN V), with the
+  generated kernels and with stock FlashTP's: within float32 rounding (VERSIONS.md). SevenNet-l3i5 and the other
+  models: GPU checks of 0.0.6 only (unchanged conversion).
 
 ## Credits and licences
 

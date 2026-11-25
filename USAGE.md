@@ -114,8 +114,10 @@ Same arguments and outputs as `sevenn train`; every convolution is chunked over 
 force and stress losses, and checkpoints are ordinary SevenNet checkpoints. `LECHUNK_EDGES=0` trains without chunking
 for comparison. One process per GPU, serial models only; mixed precision is refused. Models built with `enable_cueq` or `enable_oeq`
 are converted but have not been tested. A chunked step costs more than an unchunked one where both
-fit (1.4-2.0× per step on an RTX 4090 with the generated kernels); since 0.0.7 its cost per atom no longer grows with
-the batch (each chunk handles only its own atoms; edges need not be sorted).
+fit: 1.4-2.0× per step, measured on an RTX 4090 with the generated kernels, SevenNet-0 and SevenNet-l3i5, 768 to 6,144
+atoms. Since 0.0.7 each chunk handles only its own atoms (edges need not be sorted): on the same card the time per atom
+stayed flat from 6,144 atoms to the largest batch (README), where in 0.0.6 it grew with the batch. A chunk holds at most
+`LECHUNK_EDGES` edges; an atom whose edges straddle two chunks gets the sum of both.
 
 Several GPUs (`sevenn train -d`): **build the graphs before starting**, with the model's cutoff (5.0 here), and give
 the built file as `load_trainset_path` in the input.
@@ -139,7 +141,7 @@ then waits forever. A distributed run that stands still with idle GPUs has most 
 | `examples/01_unit_tests.sh` | FlashTP's tests: generated operators against e3nn (float64 reference), chunk sizes from 1 edge to all edges, the fallback, stream and device safety |
 | `examples/02_model_check.sh [MODEL] [MODAL]` | a SevenNet model with LeChunk against the same model unchunked: energy, forces, stress, radial-weight gradients, a structure without edges (another cell: `radial_chunk_check.py --cell FILE`) |
 | `lechunk/radial_chunk_train_check.py` | one training step's energy, forces, stress, loss and parameter gradients, chunked against unchunked (`--modal M` for a multi-modal model, `--double` on the CPU for an exact check) |
-| `lechunk/radial_chunk_train_tests.py` | guards of the training path (CPU) |
+| `lechunk/radial_chunk_train_tests.py` | guards of the training path, and (test 7) float64 training outputs and gradients, chunked against unchunked, for chunk sizes from 1 edge to all edges, atoms and structures without edges, and shuffled edges (CPU) |
 | `examples/04_lammps_ladder.sh` + `05_compare.py` | largest system per deployment in LAMMPS, then thermo of the deployments at equal size (`--check`: pass or fail against tolerances; exit status 1 on failure, on failed runs, or if an arm was not compared; `--arms` names the arms expected) |
 
 ## Limits

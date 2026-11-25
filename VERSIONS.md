@@ -22,21 +22,31 @@ What ran with which code:
   whereas `examples/` uses this folder's FlashTP, which adds the stream fix to FlashTP's kernels). On the TITAN V,
   `test_codegen.py` and Python force calls with the fallback on and off. The operator tests on the RTX PRO 6000 ran
   at `45db706`.
-- **0.0.7** (25 Nov; FlashTP head `92fc9ae`, as 0.0.6) changes only `lechunk/radial_chunk_train.py`, the training
-  path: each chunk now works on its own atoms (its block of destination atoms and the sources its edges read) instead
-  of node arrays of the whole batch, and chunks are cut between destinations (edges are sorted by destination first if
-  they are not). The three passes (forward, first backward, double backward) and the conversion checks are those of
-  0.0.6. Checked:
-  - `radial_chunk_train_tests.py`, with new float64 tests (a batch of three structures, one with an atom that has no
-    neighbour; chunks of 1, 7, 100 edges and one larger than the batch; edges in shuffled order): outputs and
-    parameter gradients equal the unchunked model's to 1e-15 relative, on the CPU with e3nn 0.5.5 (SevenNet 0.13.0)
-    and e3nn 0.6.0 (SevenNet-Polar);
-  - `radial_chunk_train_check.py --double` (one structure; a batch of three): passed, as for 0.0.6;
-  - on a TITAN V (generated kernels, float32): `radial_chunk_train_check.py` on 768 atoms and on a batch of six,
-    passed; training-batch ladders of 0.0.6 and 0.0.7 (README);
-  - on an RTX 4090: the training-batch ladder of 0.0.7, same build and protocol as 0.0.6's (README).
-  0.0.7 has not run the examples or LAMMPS (unchanged since 0.0.6), on an A100, PRO 5000 or Grace Hopper, or in
-  distributed training.
+- **0.0.7** (25 Nov; FlashTP head `92fc9ae`, as 0.0.6) changes the training script `lechunk/radial_chunk_train.py`,
+  its tests (`radial_chunk_train_tests.py`, test 7) and the docs. Each chunk now works on its own atoms (its block of
+  destination atoms and the sources its edges read) instead of node arrays of the whole batch; edges are sorted by
+  destination first if they are not. Chunks hold at most `chunk` edges, as in 0.0.6 (an atom whose edges straddle two
+  chunks gets the sum of both). The three passes (forward, first backward, double backward) and the conversion checks
+  are those of 0.0.6. An audit (four independent runs) found no critical or high issue; its findings were applied
+  (CHANGES.md). Checked after those fixes:
+  - `radial_chunk_train_tests.py` on the CPU in two environments (e3nn 0.5.5, SevenNet 0.13.0, PyTorch 2.6.0; e3nn
+    0.6.0, SevenNet 0.12.2.dev0, PyTorch 2.5.1): test 7, float64, a batch of five structures with atoms without edges
+    at the start, inside a middle structure and at the end and a one-atom structure without edges, chunks of 1, 7, 40,
+    100 edges, all edges and more, and shuffled edges: outputs and parameter gradients within 8e-16 and 8e-15 of the
+    largest value. Test 7 fails (errors of order 1) if the output rows of a split atom are assigned instead of added;
+  - `radial_chunk_train_check.py --double` (one structure with chunks of 500 and of 33 edges; a batch of three): passed
+    in both environments (forces within 3e-15, gradients 5e-15 relative);
+  - on a TITAN V (float32), with stock FlashTP's kernels (`FLASHTP_BACKEND=flashtp`) and with the generated ones:
+    `radial_chunk_train_check.py` on 768 atoms (chunks of 4,096 edges), on a batch of six (2,000) and with chunks of 33
+    edges, passed; the batch of test 7 (its middle structure 48 atoms) with chunks of 7, 40, 333 and all edges and with
+    shuffled edges, against the unchunked model: energies within 1.4e-7 relative, forces 4.3e-6 eV/Å, parameter
+    gradients 4.0e-6 relative; the training-batch ladders of SevenNet-0 and SevenNet-l3i5 (README).
+  The training-batch ladders (README) ran on eight GPUs (TITAN V, RTX 2080 Ti, RTX 3090, RTX 4080 SUPER, two RTX 4090,
+  RTX PRO 5000, A100 80 GB PCIe) with the 0.0.7 candidate that cut chunks between destinations, in each machine's
+  0.0.5 benchmark build (FlashTP kernels identical to 0.0.6 and 0.0.7; on the RTX 4090: PyTorch 2.6.0+cu124, e3nn
+  0.5.5), not in the environments of the table above. Up to 768 atoms (one chunk) peak memory is 0.5-2.4% above
+  0.0.6's. 0.0.7 has not run the examples or LAMMPS (unchanged since 0.0.6), on Grace Hopper, or in distributed
+  training.
 - **0.0.6** (23 Nov; FlashTP head `92fc9ae`) applies the fixes of the audit of 0.0.5 (CHANGES.md). The kernels and the
   operators are those of 0.0.5 (`codegen.py` is byte-identical), so the capacities and speeds of 0.0.5 stand.
   The zip was tested as sent on an RTX PRO 5000 (PyTorch 2.11.0+cu128, e3nn 0.6.0, Open MPI; 62 test steps,

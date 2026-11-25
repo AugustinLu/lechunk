@@ -349,6 +349,13 @@ No SevenNet file is changed. `lechunk/` holds the scripts that convert SevenNet'
 - `radial_chunk_train.py`: only SevenNet's pointwise activations accepted; autocast refused. `lechunk_train.py`: negative `LECHUNK_EDGES` refused; also hooks `sevenn.model_build`; fails if the model was never built through the hook.
 - `radial_chunk_check.py`: checkpoint files accepted; tolerances and an exit status; every repeat compared. `radial_chunk_train_check.py`: an out-of-memory run no longer passes; `radial_chunk_train_tests.py`: tests of the new refusals.
 
+### 0.0.7 (25 Nov): per-chunk training
+
+No kernel, operator, deploy or MD change: only `lechunk/radial_chunk_train.py`, its tests and the docs.
+
+- **Training cost no longer grows with the batch**: in 0.0.6 each chunk of the training wrapper worked on node arrays of the whole batch (the convolution output and the gradient with respect to the node features, and two more in the double backward), so a step's time per atom grew with the batch. Each chunk now works on its own atoms: the destination atoms of its edges (a contiguous block, since edges are taken in order of destination and sorted once if they are not) and the sources its edges read, renumbered locally. Its outputs are added into its block's rows and its gradients added at its atoms.
+- **Audit of 0.0.7** (four independent runs; no critical or high finding) and its fixes: chunks hold at most `chunk` edges again (the candidate cut chunks between two destinations, so an atom with more edges than `chunk` was never split and a chunk could exceed the setting); output rows of an atom split across two chunks are added; unused saved indices removed; test 7 extended (atoms without edges at the start of the batch and inside a structure, a structure without edges, chunks that split atoms, chunk equal to the number of edges, tighter tolerances with an elementwise check); a GPU check with stock FlashTP's kernels; the docs' figures restated with their conditions.
+
 ### 0.0.6 (23 Nov): the findings of the audit of 0.0.5
 
 No kernel and no operator changes: `codegen.py` is byte-identical to 0.0.5.

@@ -7,9 +7,13 @@
   5. converting again with another chunk size raises; with the same one it changes nothing;
   6. a hook or an instance-level forward on the radial network is refused;
   7. (0.0.7, per-chunk slices) in float64, the same energies, forces, stress and parameter gradients as the unchunked
-     model (relative 1e-10) for a batch of three structures, one of them with an atom that has no neighbour: chunk
-     sizes 1 (one destination per chunk), 7, 100 and larger than the batch, and the same batch with its edges in a
-     shuffled order (not sorted by destination).
+     model (largest difference at most 1e-12 of the largest value, and elementwise within 1e-6 relative: float64 rounding
+     alone reaches 1e-9 on elements a million times smaller than the largest, even with one chunk; a lost or doubled
+     contribution gives order 1) for a batch
+     of five structures with atoms that have no neighbour at the start of the batch, inside a structure in the middle
+     and at the end, and a one-atom structure without edges between two others: chunk sizes 1, 7 and 40 (below the
+     largest degree, 45, so a destination's edges are split across two chunks), 100, exactly the number of edges and
+     larger, and the same batch with its edges in a shuffled order (not sorted by destination).
 usage: python radial_chunk_train_tests.py   (needs SevenNet on PYTHONPATH; exit status 1 on failure)"""
 import os
 import sys
@@ -136,7 +140,8 @@ for what in ('forward hook', 'forward override'):
         h.remove()
     else:
         del net.forward
-# 7. float64: chunked (slices) == unchunked, batch with an isolated atom, several chunk sizes, shuffled edges
+# 7. float64: chunked (slices) == unchunked, batch with isolated atoms and an edgeless structure, several chunk sizes
+# (destinations split across chunks), shuffled edges
 from torch_geometric.data import Batch
 from sevenn.model_build import build_E3_equivariant_model
 from sevenn.nn.node_embedding import OnehotEmbedding
@@ -160,17 +165,32 @@ def _onehot64(self, data):
 OnehotEmbedding.forward = _onehot64
 m64.train(); m64.set_is_batch_data(True)
 p64 = [q for q in m64.parameters() if q.requires_grad]
-structs = []
-for i, rep in enumerate([(1, 1, 1), (2, 1, 1), (1, 1, 1)]):
-    a = at.repeat(rep); a.rattle(0.05, seed=10 + i)
-    if i == 2:   # an extra Zr far from the others: no neighbour within the cutoff
-        a = a.copy(); a.set_cell([30, 30, 30], scale_atoms=False); a.append('Zr'); a.positions[-1] = [20, 20, 20]
-    structs.append(graph(a))
+def _alone(sym):   # a one-atom structure: no edges
+    return Atoms(sym, positions=[[5, 5, 5]], cell=[30, 30, 30], pbc=True)
+
+
+def _cluster(rep, seed, far_at):   # a rattled cluster with one Zr far from it (no neighbour), at index far_at
+    a = at.repeat(rep); a.rattle(0.05, seed=seed)
+    a = a.copy(); a.set_cell([30, 30, 30], scale_atoms=False)
+    far_zr = Atoms('Zr', positions=[[20, 20, 20]])
+    return a[:far_at] + far_zr + a[far_at:]
+
+
+# isolated atoms: the first atom of the batch, one inside structure 2 (index 3), the last atom of the batch; structure
+# 3 has no edges at all
+alln = [_alone('O'), _cluster((1, 1, 1), 10, 3), _alone('Zr'), at.repeat((2, 1, 1)), _cluster((1, 1, 1), 12, len(at))]
+alln[3].rattle(0.05, seed=11)
+structs = [graph(a) for a in alln]
 data0 = Batch.from_data_list(structs)
 for k in data0.keys():   # the graphs are built in float32: cast as radial_chunk_train_check.py does
     if torch.is_tensor(data0[k]) and data0[k].is_floating_point():
         data0[k] = data0[k].double()
 E = int(data0[KEY.EDGE_IDX].shape[1])
+_dst = data0[KEY.EDGE_IDX][1]
+_deg = torch.bincount(_dst, minlength=int(data0[KEY.NODE_FEATURE].shape[0]))
+_iso = torch.nonzero(_deg == 0).flatten().tolist()
+print(f'7. batch: {int(_deg.numel())} atoms, {E} edges, degree {int(_deg[_deg > 0].min())}-{int(_deg.max())}, '
+      f'atoms without edges {_iso}')
 
 
 def shuffled(d):
@@ -196,17 +216,28 @@ def rel(a, b):
     return float((a - b).abs().max() / b.abs().max().clamp_min(1e-300))
 
 
+def elem(a, b):   # elementwise relative difference; values below 1e-12 of the largest are compared absolutely
+    floor = 1e-12 * float(b.abs().max().clamp_min(1e-300))
+    return float(((a - b).abs() / b.abs().clamp_min(floor)).max())
+
+
 rct.revert(m64)
 ref, gref = step64(data0)
-for tag, chunk, d in [('chunk 1', 1, data0), ('chunk 7', 7, data0), ('chunk 100', 100, data0),
-                      (f'chunk > {E} edges', E + 5, data0), ('chunk 7, shuffled edges', 7, shuffled(data0))]:
+iso_f = ref[1][_iso].abs().max()
+print(f'7. unchunked: largest force on an atom without edges {float(iso_f):.1e}')
+ds = shuffled(data0)
+for tag, chunk, d in [('chunk 1', 1, data0), ('chunk 7', 7, data0), ('chunk 40', 40, data0),
+                      ('chunk 100', 100, data0), (f'chunk = {E} edges', E, data0), (f'chunk = {E + 5}', E + 5, data0),
+                      ('chunk 7, shuffled edges', 7, ds), ('chunk 40, shuffled edges', 40, ds)]:
     rct.revert(m64); rct.convert(m64, chunk)
     pred, gs = step64(d)
+    pairs_g = [(q, r) for q, r in zip(gs, gref) if q is not None and r is not None]
     worst_out = max(rel(a, b) for a, b in zip(pred, ref))
+    worst_g = max(rel(q, r) for q, r in pairs_g)
+    el = max([elem(a, b) for a, b in zip(pred, ref)] + [elem(q, r) for q, r in pairs_g])
     undefined = sum((q is None) != (r is None) for q, r in zip(gs, gref))
-    worst_g = max(rel(q, r) for q, r in zip(gs, gref) if q is not None and r is not None)
-    good = worst_out < 1e-10 and worst_g < 1e-10 and undefined == 0
-    print(f'7. {tag:24} {E} edges: outputs {worst_out:.1e}, gradients {worst_g:.1e}, '
+    good = worst_out < 1e-12 and worst_g < 1e-12 and el < 1e-6 and undefined == 0
+    print(f'7. {tag:26}: outputs {worst_out:.1e}, gradients {worst_g:.1e}, elementwise {el:.1e}, '
           f'{undefined} defined in one only -> {"ok" if good else "FAILED"}')
     ok &= good
 rct.revert(m64)
