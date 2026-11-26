@@ -145,7 +145,7 @@ and the same time per atom at the largest batches (101.8 and 163.6 µs).
   a chunk handles only its own atoms. Measured on the RTX 4090 (SevenNet-0, 96-atom structures), the time per atom
   stays at 40.4-41.4 µs from 6,144 to 98,304 atoms (0.0.6: 44.7 at 6,144, 109.2 at 86,016). 0.0.7 ran 98,304 atoms
   where 0.0.6 failed (0.0.6's largest: 86,016); on every GPU the largest batch of 0.0.7 is that of 0.0.6 or larger.
-- Up to 768 atoms (one chunk), peak memory is 0.5-2.4% higher than 0.0.6's; from 3,072 atoms it is lower (by 11-16%
+- Up to 768 atoms (one or two chunks), peak memory is 0.5-2.4% higher than 0.0.6's; from 3,072 atoms it is lower (by 11-16%
   at 24,576 atoms) (RTX 4090).
 - Where both fit, a chunked step costs 1.4-2.0× a step with the same kernels unchunked (RTX 4090, SevenNet-0 and
   SevenNet-l3i5, 768-6,144 atoms); at 6,144 atoms it is 1.05-1.09× (SevenNet-0, 12- to 768-atom structures) and 0.85×

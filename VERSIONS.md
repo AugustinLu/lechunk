@@ -44,7 +44,7 @@ What ran with which code:
   The training-batch ladders (README) ran on eight GPUs (TITAN V, RTX 2080 Ti, RTX 3090, RTX 4080 SUPER, two RTX 4090,
   RTX PRO 5000, A100 80 GB PCIe) with the 0.0.7 candidate that cut chunks between destinations, in each machine's
   0.0.5 benchmark build (FlashTP kernels identical to 0.0.6 and 0.0.7; on the RTX 4090: PyTorch 2.6.0+cu124, e3nn
-  0.5.5), not in the environments of the table above. Up to 768 atoms (one chunk) peak memory is 0.5-2.4% above
+  0.5.5), not in the environments of the table above. Up to 768 atoms (one or two chunks) peak memory is 0.5-2.4% above
   0.0.6's. 0.0.7 has not run the examples or LAMMPS (unchanged since 0.0.6), on Grace Hopper, or in distributed
   training.
 - **0.0.6** (23 Nov; FlashTP head `92fc9ae`) applies the fixes of the audit of 0.0.5 (CHANGES.md). The kernels and the
