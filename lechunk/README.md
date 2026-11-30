@@ -1,6 +1,6 @@
 # lechunk: the SevenNet-side scripts
 
-Plain scripts, run with `python lechunk/<script>.py` (each one puts its own folder on `sys.path`). They are the study's scripts as of this package, byte for byte; some results in VERSIONS.md were obtained with earlier versions of them (each bullet there names its version). Each script's docstring explains its arguments.
+Plain scripts, run with `python lechunk/<script>.py` (each one puts its own folder on `sys.path`). VERSIONS.md lists what was tested with them. Each script's docstring explains its arguments.
 
 | file | what | sha256 (first 16) |
 |---|---|---|

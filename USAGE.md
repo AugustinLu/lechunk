@@ -25,14 +25,14 @@ Three ways, same model, same LAMMPS:
 - Several GPUs (`pair_style e3gnn/parallel`): add `--parallel` (the output is a new or empty folder, as
   `sevenn get_model --get_parallel`). With `--whole-mlp --parallel`, `--local-out` also skips the output rows of ghost
   atoms (opt-in; it relies on every edge destination being a local atom, which SevenNet's parallel graph guarantees).
-- `--emb-once` needs a patched parallel pair style that is not part of this preview: do not use it.
-- A deployed model can be moved together with its manifest (since 0.0.5); the compiled kernel libraries cannot.
+- `--emb-once` needs a patched parallel pair style that is not part of LeChunk: do not use it.
+- A deployed model can be moved together with its manifest; the compiled kernel libraries cannot.
 - Deploy on the machine and in the environment where LAMMPS will run: the manifest records the paths of the compiled
-  kernel libraries. A failed build leaves a previous model and its manifest as they were (since 0.0.6), and
+  kernel libraries. A failed build leaves a previous model and its manifest as they were, and
   `--preload` refuses a model or library that changed since. Publishing the new files is a few renames, not one: a
   failure between them (very unlikely), or a run started while `examples/03_deploy.sh` publishes, can meet a new model
   with an old manifest, which `--preload` refuses (hash check). Do not start runs while a deploy publishes.
-- Refused before anything is written (since 0.0.6): an output that is the checkpoint itself or a link to it, and a
+- Refused before anything is written: an output that is the checkpoint itself or a link to it, and a
   checkpoint whose `type_map` is not in index order (SevenNet's deploy writes LAMMPS's species list in key order, so
   LAMMPS would compute with the wrong species). `sevenn get_model` does not check the latter: before using it on a
   checkpoint from elsewhere, run `python "$LECHUNK_HOME/lechunk/deploy_chunked.py" --check-checkpoint CHECKPOINT`.
@@ -115,8 +115,8 @@ force and stress losses, and checkpoints are ordinary SevenNet checkpoints. `LEC
 for comparison. One process per GPU, serial models only; mixed precision is refused. Models built with `enable_cueq` or `enable_oeq`
 are converted but have not been tested. A chunked step costs more than an unchunked one where both
 fit: 1.4-2.0× per step, measured on an RTX 4090 with the generated kernels, SevenNet-0 and SevenNet-l3i5, 768 to 6,144
-atoms. Since 0.0.7 each chunk handles only its own atoms (edges need not be sorted): on the same card the time per atom
-stayed flat from 6,144 atoms to the largest batch (README), where in 0.0.6 it grew with the batch. A chunk holds at most
+atoms. Each chunk handles only its own atoms (edges need not be sorted), so the time per atom stays flat from 6,144
+atoms to the largest batch on the same card (README). A chunk holds at most
 `LECHUNK_EDGES` edges; an atom whose edges straddle two chunks gets the sum of both.
 
 Several GPUs (`sevenn train -d`): **build the graphs before starting**, with the model's cutoff (5.0 here), and give
