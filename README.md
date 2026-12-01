@@ -1,5 +1,7 @@
 # LeChunk 0.1.0
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24716174.svg)](https://doi.org/10.5281/zenodo.24716174)
+
 Using chunks to reduce memory footprint in MLIPs. Release 0.1.0, 30 Nov 2026.
 
 LeChunk lets equivariant SevenNet models train with much larger batches and structures per GPU, and run larger MD
@@ -10,6 +12,7 @@ FlashTP, with per-layer generated CUDA kernels, and plugs into an unmodified Sev
 
 This is the first public release, **0.1.0**. What it does, where the memory goes in SevenNet, and what was measured: the technical
 report [docs/LeChunk_0.1_technical_report.pdf](docs/LeChunk_0.1_technical_report.pdf). How to cite: [CITATION.cff](CITATION.cff).
+Zenodo archive: <https://doi.org/10.5281/zenodo.24716174> (all versions), <https://doi.org/10.5281/zenodo.24716175> (0.1.0).
 
 In short: use LeChunk to **train** with larger batches and larger structures per GPU (8-11 times the batch of the
 other SevenNet paths on an RTX 4090), and for **MD** of systems that do not fit in the other paths (many GPUs, older
